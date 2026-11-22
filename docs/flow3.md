@@ -418,3 +418,37 @@ Recovery preserves the original worker HEAD while constructing and checking a
 candidate commit object. A further crash can resume verification of the same
 saved edits without another coding dispatch or repair charge. Focused sibling
 checks are limited to owners that are still accepted at verification time.
+
+Unclassified local-verification and checkpoint failures now receive a last-resort
+LLM investigation when a repair harness and remaining repair allowance exist.
+This defaults on; `flow3.failureInvestigation: false` disables it. The command is
+the existing configured/inferred repair harness. `phaseTimeouts.investigate`
+defaults to 60 seconds and cannot exceed 60 seconds or the remaining run deadline.
+No additional coding allowance is granted. A configured quota reserve must also
+be confirmed available before a new investigation; an unavailable probe or low
+reserve holds the investigation without a provider call.
+
+FlowRunner first persists an investigation claim bound to the failure, source,
+requirements, checks, inputs and environment. The investigator reads a separate
+snapshot including saved edits, with read-only harness settings, and supplies a
+final JSON artifact through `DAG_REVIEW_OUTPUT` (Codex uses its final-response
+artifact). Other harnesses must write that artifact explicitly. Transcript text
+alone cannot authorize recovery. FlowRunner validates the response identity,
+quoted diagnostic and owned source evidence, rejects source mutation and any
+proposed new command/authority, then routes an eligible diagnosis through the
+existing guarded node or checkpoint repair. All original checks still run.
+
+Claims and responses survive resume. A completed diagnosis can be reused only
+for the identical failure/source authority; an interrupted or rejected claim is
+never dispatched again for that identity. Investigator PIDs participate in the
+existing orphan inspection/cleanup. Independent work keeps its existing slots.
+Environment/authentication/quota failures, human approvals, known dependency
+problems, acceptance gaps, oversized work and exhausted repair budgets retain
+their established routing. This is diagnosis of unfamiliar check failures, not
+runtime decomposition or permission to alter tests, requirements or acceptance.
+
+Validation: `npm test` passed all 587 tests in 40 suites. The nine investigation
+regressions simulate LLM responses while running real behavioral checks, Git
+integration, process-death/resume and orphan cleanup. They cover unsafe/malformed
+proposals, provider failure, unchanged retry, quota reserve, bounded unsuccessful
+repair and checkpoint repair. Live-provider response behavior is not validated.

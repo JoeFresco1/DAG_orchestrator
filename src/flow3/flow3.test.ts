@@ -292,17 +292,19 @@ test('missing artifact from a unique future producer defers a wave error and get
   assert.equal(r.result?.flow3?.passed, true, JSON.stringify(r.result));
 });
 
-test('quota or unknown checkpoint failure never launches a coding repair', async () => {
+test('quota bypasses investigation; unknown checkpoint failures require a validated diagnosis before coding repair', async () => {
   for (const output of ['HTTP 429 usage limit reached', 'unexpected external service condition']) {
     const f = fixture([node('a')], { repairCommand: 'repair', repairRounds: 2 });
-    let repairs = 0;
+    let repairs = 0, investigations = 0;
     const r = runner(f, async (_task, ctx, cmd) => {
       if (cmd === 'work') writeFileSync(join(ctx.cwd!, 'a.txt'), 'ready');
       if (cmd === 'full') return { exitCode: 1, output };
-      if (cmd === 'repair') repairs++;
+      if (ctx.env?.DAG_PHASE === 'repair') repairs++;
+      if (ctx.env?.DAG_PHASE === 'investigate') { investigations++; assert.equal(ctx.readOnly, true); }
       return ok;
     });
     await r.start(); assert.equal(repairs, 0); assert.equal(f.run.flowState?.repairRound, 0);
+    assert.equal(investigations, output.startsWith('HTTP 429') ? 0 : 1);
     assert.equal(r.result?.flow3?.passed, false);
   }
 });

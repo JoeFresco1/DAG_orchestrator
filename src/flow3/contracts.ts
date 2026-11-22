@@ -1,11 +1,11 @@
 import type { SettingsProblem } from '../types.js';
 import type { PlanningCheck } from '../planning/contracts.js';
 
-export const PHASES = ['setup', 'work', 'verify', 'repair', 'land', 'resolve', 'checkpoint', 'integration', 'advisory', 'review'] as const;
+export const PHASES = ['setup', 'work', 'verify', 'repair', 'land', 'resolve', 'checkpoint', 'integration', 'advisory', 'review', 'investigate'] as const;
 export type Phase = typeof PHASES[number];
 export const PHASE_TIMEOUTS: Record<Phase, number> = {
   setup: 300_000, work: 900_000, verify: 30_000, repair: 300_000, land: 120_000, resolve: 120_000,
-  checkpoint: 180_000, integration: 900_000, advisory: 30_000, review: 300_000,
+  checkpoint: 180_000, integration: 900_000, advisory: 30_000, review: 300_000, investigate: 60_000,
 };
 
 export interface NodeBrief {
@@ -62,6 +62,8 @@ export interface RepairIntent {
   status: 'pending' | 'scheduled';
 }
 export interface FlowSettings {
+  /** Read-only last-resort diagnosis with the configured repair harness. Default true. */
+  failureInvestigation?: boolean;
   quotaReservePercent?: number;
   completion?: { mode: 'scoped' | 'whole-product'; required: string[]; optional: string[] };
   /** Include ignored fixtures/data and external environment revisions explicitly. */
@@ -172,6 +174,10 @@ export interface FlowState {
   deadlineAt?: number;
   nodeRepairs?: Record<string, { used: number; failures: string[]; history: RepairContext[] }>;
   repairIntents?: RepairIntent[];
+  /** Claimed before dispatch; a crash never grants another investigation of this identity. */
+  investigations?: Record<string, { status: 'started' | 'finished' | 'failed'; fingerprint: string;
+    command: string; task: string; source: string; at: string; workspace?: string; outputFile: string; pid?: number | null;
+    decision?: RepairDecision; reason?: string }>;
   review?: { identity: string; status: 'off' | 'pending' | 'pass' | 'fail' | 'error'; output?: string; results?: { task: string; verdict: 'pass' | 'fail' | 'error'; output: string; evidenceRef?: string }[] };
   reviewHistory?: NonNullable<FlowState['review']>[];
   implementationComplete?: boolean;
@@ -189,8 +195,9 @@ export function validateFlowSettings(value: unknown): SettingsProblem[] {
   const problems: SettingsProblem[] = [];
   const fail = (field: string, reason: string) => problems.push({ field: `flow3.${field}`, reason });
   if (!record(value)) return [{ field: 'flow3', reason: 'must be an object' }];
-  const allowed = new Set(['quotaReservePercent', 'phaseTimeouts', 'idleTimeoutMs', 'cachePaths', 'waveChecks', 'finalChecks', 'additionalFinalChecks', 'advisoryCommand', 'repairCommand', 'conflictCommand', 'repairRounds', 'nodeRepairRounds', 'checkPrerequisites', 'repairProtectedPaths', 'completion', 'acceptanceInputs', 'environmentIdentity', 'requiredEvidence']);
+  const allowed = new Set(['failureInvestigation', 'quotaReservePercent', 'phaseTimeouts', 'idleTimeoutMs', 'cachePaths', 'waveChecks', 'finalChecks', 'additionalFinalChecks', 'advisoryCommand', 'repairCommand', 'conflictCommand', 'repairRounds', 'nodeRepairRounds', 'checkPrerequisites', 'repairProtectedPaths', 'completion', 'acceptanceInputs', 'environmentIdentity', 'requiredEvidence']);
   for (const key of Object.keys(value)) if (!allowed.has(key)) fail(key, 'unknown setting');
+  if (value.failureInvestigation !== undefined && typeof value.failureInvestigation !== 'boolean') fail('failureInvestigation', 'must be a boolean');
   if (value.quotaReservePercent !== undefined && (!Number.isFinite(value.quotaReservePercent) || Number(value.quotaReservePercent) < 0 || Number(value.quotaReservePercent) >= 100)) fail('quotaReservePercent', 'must be 0..<100');
   if (value.completion !== undefined) {
     const c = value.completion;
@@ -205,7 +212,7 @@ export function validateFlowSettings(value: unknown): SettingsProblem[] {
   if (value.phaseTimeouts !== undefined) {
     if (!record(value.phaseTimeouts)) fail('phaseTimeouts', 'must be an object');
     else for (const [phase, ms] of Object.entries(value.phaseTimeouts)) {
-      const max = phase === 'verify' ? 60_000 : phase === 'advisory' ? 60_000 : 86_400_000;
+      const max = ['verify', 'advisory', 'investigate'].includes(phase) ? 60_000 : 86_400_000;
       if (!PHASES.includes(phase as Phase) || !Number.isSafeInteger(ms) || Number(ms) < 1 || Number(ms) > max) {
         fail(`phaseTimeouts.${phase}`, `must name a phase and be between 1 and ${max} milliseconds`);
       }

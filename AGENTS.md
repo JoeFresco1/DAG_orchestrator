@@ -26,7 +26,9 @@ See `docs/flow3.md` and the current architecture in `docs/dag-flow3.0.md`.
   Codex/OpenCode/Claude conversation. File overlap serializes units.
 - A concrete implementation failure gets one retry preserving saved edits.
   Eligible verifier failures get one in-place repair by default, with a separate
-  deadline. Quota/setup/unknown failures are held; failure blocks descendants.
+  deadline. Unclassified check failures can receive one read-only LLM investigation
+  per unchanged source/failure identity before a hold, using the configured repair
+  harness and remaining repair allowance. Quota/setup/human gates remain held.
 - Verified candidates survive merge failure. Resolve only conflict marker blocks;
   never rerun implementation because landing conflicted.
 - Wave checks and final checks produce targeted fix nodes from actual errors.

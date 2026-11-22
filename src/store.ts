@@ -1140,7 +1140,7 @@ export interface RecoveryResult {
 // never started it. Requeue and report pids for orphan cleanup.
 export function recoverInterrupted(run: Run): RecoveryResult {
   const requeued: string[] = [];
-  const orphanPids: number[] = [];
+  const orphanPids: number[] = Object.values(run.flowState?.investigations ?? {}).flatMap(i => i.pid ? [i.pid] : []);
   for (const task of Object.values(run.tasks)) {
     if (task.status !== 'running') continue;
     if (task.pid) orphanPids.push(task.pid);
@@ -1160,9 +1160,9 @@ export function recoverInterrupted(run: Run): RecoveryResult {
 // holds the file lock, so a caller that got past `guard` owns the file and any
 // 'running' task is a leftover from a crashed process.
 export function orphanedPids(run: Run): number[] {
-  return Object.values(run.tasks)
+  return [...Object.values(run.tasks)
     .filter((t) => t.pid !== null)
-    .map((t) => t.pid as number);
+    .map((t) => t.pid as number), ...Object.values(run.flowState?.investigations ?? {}).flatMap(i => i.pid ? [i.pid] : [])];
 }
 
 // Kill a worker and its descendants. Detached workers spawn their own process
@@ -1190,6 +1190,13 @@ export function killPid(pid: number): boolean {
 // caller can report what was actually found and killed.
 export function killOrphans(run: Run): { pid: number; killed: boolean }[] {
   const out: { pid: number; killed: boolean }[] = [];
+  for (const investigation of Object.values(run.flowState?.investigations ?? {})) {
+    if (!investigation.pid) continue;
+    const pid = investigation.pid, killed = killPid(pid);
+    investigation.pid = null;
+    out.push({ pid, killed });
+    logEvent(run, 'note', null, `investigation orphan pid ${pid}: ${killed ? 'killed' : 'not found'}`);
+  }
   for (const task of Object.values(run.tasks)) {
     if (task.pid === null) continue;
     const pid = task.pid;
