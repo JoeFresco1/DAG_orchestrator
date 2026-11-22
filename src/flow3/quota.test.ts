@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -8,7 +8,7 @@ import { gitRepo } from '../test-helpers.js';
 import { loadRun, saveRun } from '../store.js';
 import { compileFlowPlan } from './graph.js';
 import { flowProgress } from './progress.js';
-import { quotaSignal } from './quota.js';
+import { createCodexQuotaProbe, quotaSignal } from './quota.js';
 
 const ok = { exitCode: 0, output: 'ok' }, quota = { exitCode: 1, output: "ERROR: You've hit your usage limit" };
 const fresh = async () => ({ remainingPercent: 80, observedAt: Date.now() });
@@ -20,6 +20,35 @@ function fixture(ids = ['a']) {
 function runner(f: ReturnType<typeof fixture>, executor: Executor, opts: Partial<RunnerOptions> = {}) {
   return new DagRunner(f.run, { cwd: f.cwd, file: f.file, executor, persist: r => saveRun(r, f.file), ...opts });
 }
+test('Codex quota transport uses one process for distinct fresh reads and reconnects after close', async () => {
+  let launches = 0;
+  const script = `
+    const { createInterface } = require('node:readline');
+    let reads = 0;
+    createInterface({ input: process.stdin }).on('line', line => {
+      const request = JSON.parse(line);
+      if (request.method === 'initialize') console.log(JSON.stringify({ id: request.id, result: {} }));
+      if (request.method === 'account/rateLimits/read') {
+        const usedPercent = 20 + ++reads;
+        console.log(JSON.stringify({ id: request.id, result: { rateLimits: { primary: { usedPercent } } } }));
+      }
+    });
+  `;
+  const quota = createCodexQuotaProbe(() => {
+    launches++;
+    return spawn(process.execPath, ['-e', script], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+  });
+  try {
+    const readings = await Promise.all([quota.read(), quota.read()]);
+    assert.deepEqual(readings.map(reading => reading.remainingPercent), [79, 78]);
+    assert.equal((await quota.read()).remainingPercent, 77);
+    assert.equal(launches, 1);
+    quota.close();
+    assert.equal((await quota.read()).remainingPercent, 79);
+    assert.equal(launches, 2);
+  } finally { quota.close(); }
+});
+
 test('healthy plan uses identical commands without quota telemetry; generic failures never probe', async () => {
   assert.equal(quotaSignal('HTTP 429 too many requests'), false);
   for (const mode of ['absent', 'unused', 'failed']) {

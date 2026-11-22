@@ -129,8 +129,12 @@ global "last session" switch with parallel workers.
 Only pending nodes with completed dependencies, open approval gates and available
 slots dispatch. Units with overlapping `touches` run serially. Failed/skipped
 dependencies block their descendants. Failure does not stop an independent unit.
-Collapsed chain units form topological waves; a wave checkpoint waits for active
-units to finish before checking the shared integration branch.
+Collapsed chain units form topological waves. Once the current wave has dispatched
+its ready units, an idle slot can start work for a dependency-ready unit in the
+next wave. Early workers finish their work phase before the current wave checkpoint
+starts, so checks can safely use shared caches. Early edits stay isolated until the
+checkpoint and any wave repair finish. Focused verification and landing then proceed
+in wave order.
 
 Each node runs **work, then verify, then land**. A concrete implementation failure
 can use one retry with its actual diagnostic, saved edits and worker session.
@@ -164,10 +168,17 @@ detected (`build`, `typecheck`, `test`, `verify:spec`). Non-npm projects should
 configure both lists explicitly. Missing configuration is a reported incomplete
 run, not a passing empty suite, and does not launch a pointless coding repair.
 
-The final pass also reruns wave commands and every completed node's verify against
-the merged source. A pass therefore covers the integrated result, not just isolated
-worktrees. Checks run on the integration worktree; modifications to source are
-reported and preserved as a diagnostic patch, then discarded from that worktree.
+The final pass covers wave commands and every completed node's verify against the
+merged source. Set `reusableWaveChecks` to the exact wave commands that are
+deterministic across both phases. List only commands whose proof is independent of
+`DAG_PHASE`, the task ID, and hidden inputs or setup effects. Declare command inputs
+and evidence files through `acceptanceInputs`, `environmentIdentity` and
+`requiredEvidence`. A passing wave result can satisfy the same command in final
+acceptance in the current execution if the source, requirements, check configuration,
+inputs, environment and evidence still match. Final results link to the source wave
+via `reusedFrom`. Other commands execute afresh. Checks run on the integration
+worktree. Source changes are preserved in a diagnostic patch and discarded from
+that worktree.
 
 An eligible node verifier failure gets an in-place repair in the same worktree and
 session. `nodeRepairRounds` defaults to 1 and accepts 0..2. This budget is separate
@@ -336,6 +347,8 @@ against the accepted integration identity with the existing reviewer command and
 explicit verdict protocol. Fresh verification and review run on subsequent execution;
 an earlier pass is never copied to a changed identity. Review failures retain their
 output and hold completion for adjudication against requirements and evidence.
+Per-task reviewers receive each task's landed diff and inspect the final integrated
+tree for interactions affecting that task.
 Reviewer prose does not itself authorize a source modification. Standalone review
 fix-approval gates are unchanged. An acceptance-gap, fixture problem, disputed review
 or uncertain cause requires explicit diagnosis/appropriate approved work rather than
@@ -351,11 +364,12 @@ goes through its existing scoped verification. A verified candidate resumes at
 landing. A failed test, authentication failure or plain HTTP 429 does not enter
 quota recovery.
 
-The running owner can read fresh Codex usage through the installed app-server,
-without a model request. During a confirmed wait it keeps its lock and sleeps
+The running owner can read fresh Codex usage through the installed app-server
+without a model request. The process is shared within the run and each probe sends
+a fresh usage request. During a confirmed wait the runner keeps its lock and sleeps
 between reads. Only the quiescent quota wait is excluded from the run deadline;
 task attempts and repair charges remain spent. To enforce a reserve before new
-implementation dispatches, optionally set `settings.quotaReservePercent` (for
+implementation dispatches, optionally set `settings.flow3.quotaReservePercent` (for
 example, 5). No reserve or probe configuration is required for existing plans.
 Embedding harnesses can supply a read-only `RunnerOptions.quotaProbe`. A
 harness without a supported probe preserves its work for explicit continuation.

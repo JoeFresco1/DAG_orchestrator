@@ -506,7 +506,7 @@ function definitionOf(run: Run): Record<string, unknown> {
   };
 }
 
-function stateOf(run: Run): Record<string, unknown> {
+function stateContentOf(run: Run) {
   const tasks: Record<string, unknown> = {};
   for (const task of Object.values(run.tasks)) {
     const dyn: Record<string, unknown> = {};
@@ -515,8 +515,6 @@ function stateOf(run: Run): Record<string, unknown> {
   }
   return {
     storageVersion: STORAGE_VERSION,
-    updatedAt: run.updatedAt,
-    rev: run.rev,
     eventSeq: run.eventSeq,
     planningState: run.planningState,
     executionPolicy: run.executionPolicy,
@@ -526,18 +524,15 @@ function stateOf(run: Run): Record<string, unknown> {
   };
 }
 
+function stateOf(run: Run, { storageVersion, ...content } = stateContentOf(run)): Record<string, unknown> {
+  return { storageVersion, updatedAt: run.updatedAt, rev: run.rev, ...content };
+}
+
 const lastDefinitionJson = new Map<string, string>();
 const lastStateJson = new Map<string, string>();
 
 // State without the fields that change on every write, for "did anything
 // actually change" comparisons.
-function stateContent(run: Run): string {
-  const state = stateOf(run);
-  delete state.updatedAt;
-  delete state.rev;
-  return JSON.stringify(state);
-}
-
 export function newRun(objective: string): Run {
   const now = new Date().toISOString();
   return {
@@ -726,8 +721,8 @@ export function loadRun(file: string): Run {
   pathByRun.set(run, paths);
   // Store the same serialization saveRun compares against, or every save
   // rewrites the definition (and rotates its .bak) even for state-only changes.
-  lastDefinitionJson.set(paths.file, JSON.stringify(definitionOf(run), null, 2));
-  lastStateJson.set(paths.file, stateContent(run));
+  lastDefinitionJson.set(paths.file, JSON.stringify(definitionOf(run)));
+  lastStateJson.set(paths.file, JSON.stringify(stateContentOf(run)));
   return run;
 }
 
@@ -790,7 +785,7 @@ export function restoreRunCheckpoint(
   }
   // Keep the authored graph byte-for-byte stable during the state restoration.
   pathByRun.set(run, paths);
-  lastDefinitionJson.set(paths.file, JSON.stringify(definitionOf(run), null, 2));
+  lastDefinitionJson.set(paths.file, JSON.stringify(definitionOf(run)));
   lastStateJson.delete(paths.file);
   appendedSeqByRun.set(run, run.eventSeq);
   saveRun(run, file);
@@ -806,8 +801,10 @@ export function saveRun(run: Run, file: string): void {
   } catch {
     // the state write below is the critical part
   }
-  const defJson = JSON.stringify(definitionOf(run), null, 2);
-  const stateJson = stateContent(run);
+  const definition = definitionOf(run);
+  const content = stateContentOf(run);
+  const defJson = JSON.stringify(definition);
+  const stateJson = JSON.stringify(content);
   const defChanged = lastDefinitionJson.get(paths.file) !== defJson;
   const stateChanged = lastStateJson.get(paths.file) !== stateJson;
   // A command that changed nothing must not bump rev or rewrite files: the
@@ -816,12 +813,12 @@ export function saveRun(run: Run, file: string): void {
   run.updatedAt = new Date().toISOString();
   run.rev += 1;
   if (defChanged) {
-    atomicWrite(paths.file, `${defJson}\n`);
+    atomicWrite(paths.file, `${JSON.stringify(definition, null, 2)}\n`);
     lastDefinitionJson.set(paths.file, defJson);
   }
-  const nextState = `${JSON.stringify(stateOf(run), null, 2)}\n`;
+  const nextState = `${JSON.stringify(stateOf(run, content), null, 2)}\n`;
   atomicWrite(paths.state, nextState);
-  lastStateJson.set(paths.file, stateContent(run));
+  lastStateJson.set(paths.file, stateJson);
 }
 
 // Serialized read-modify-write per file: concurrent editors cannot clobber

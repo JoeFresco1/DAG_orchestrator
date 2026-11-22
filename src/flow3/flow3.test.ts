@@ -77,6 +77,43 @@ test('straight chains share one warm worktree and session; branches checkpoint i
   assert.ok(restored.tasks.a.phaseHistory?.some(p => p.phase === 'work' && p.durationMs >= 0));
 });
 
+test('a ready successor works while an unrelated chain is active, then waits for its wave to verify', async () => {
+  const f = fixture([node('a'), node('slow'), node('b', ['a']), node('c', ['a'])]);
+  f.run.settings.concurrency = 2;
+  let signalReady!: () => void;
+  const successorStarted = new Promise<void>(resolve => { signalReady = resolve; });
+  let firstCheckpoint = false;
+  const r = runner(f, async (task, ctx, cmd) => {
+    if (cmd === 'work') {
+      if (task.id === 'slow') {
+        let timeout: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([successorStarted, new Promise<never>((_, reject) => {
+            timeout = setTimeout(() => reject(Error('Ready successor did not use the idle slot')), 30_000);
+          })]);
+        } finally { clearTimeout(timeout); }
+      }
+      if (task.id === 'b') {
+        assert.equal(f.run.tasks.slow.status, 'running');
+        assert.equal(readFileSync(join(ctx.cwd!, 'a.txt'), 'utf8'), 'a');
+        assert.equal(existsSync(join(ctx.cwd!, 'slow.txt')), false);
+        signalReady();
+      }
+      writeFileSync(join(ctx.cwd!, `${task.id}.txt`), task.id);
+    }
+    if (cmd === 'wave' && !firstCheckpoint) {
+      assert.equal(existsSync(join(ctx.cwd!, 'b.txt')), false);
+      assert.equal(f.run.tasks.b.milestones?.checkedAt, undefined);
+      firstCheckpoint = true;
+    }
+    if (cmd === 'verify-b') assert.ok(firstCheckpoint);
+    return ok;
+  });
+  await r.start();
+  assert.equal(r.result?.flow3?.passed, true, JSON.stringify(r.result));
+  assert.deepEqual(f.run.flowState?.checkpoints.filter(c => c.kind === 'wave').map(c => c.nodes), [['a', 'slow'], ['b', 'c']]);
+});
+
 test('one retry then block descendants, while an independent branch finishes', async () => {
   const f = fixture([node('a'), node('b', ['a']), node('c', ['b']), node('good')]);
   const calls: string[] = [];

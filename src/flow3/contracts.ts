@@ -75,6 +75,8 @@ export interface FlowSettings {
   idleTimeoutMs?: number;
   cachePaths?: string[];
   waveChecks?: string[];
+  /** Deterministic wave commands whose evidence may satisfy final acceptance in the same execution. */
+  reusableWaveChecks?: string[];
   finalChecks?: string[];
   /** Retained v2 acceptance checks, appended to the normal full integration suite. */
   additionalFinalChecks?: string[];
@@ -144,6 +146,7 @@ export interface CheckResult {
   decision?: RepairDecision;
   outcome?: 'passed' | 'failed' | 'deferred' | 'interrupted' | 'inconclusive' | 'invalidated';
   identity?: string;
+  reusedFrom?: string;
   evidenceRef?: string;
   exitCode?: number | null;
   outputDigest?: string;
@@ -195,7 +198,7 @@ export function validateFlowSettings(value: unknown): SettingsProblem[] {
   const problems: SettingsProblem[] = [];
   const fail = (field: string, reason: string) => problems.push({ field: `flow3.${field}`, reason });
   if (!record(value)) return [{ field: 'flow3', reason: 'must be an object' }];
-  const allowed = new Set(['failureInvestigation', 'quotaReservePercent', 'phaseTimeouts', 'idleTimeoutMs', 'cachePaths', 'waveChecks', 'finalChecks', 'additionalFinalChecks', 'advisoryCommand', 'repairCommand', 'conflictCommand', 'repairRounds', 'nodeRepairRounds', 'checkPrerequisites', 'repairProtectedPaths', 'completion', 'acceptanceInputs', 'environmentIdentity', 'requiredEvidence']);
+  const allowed = new Set(['failureInvestigation', 'quotaReservePercent', 'phaseTimeouts', 'idleTimeoutMs', 'cachePaths', 'waveChecks', 'reusableWaveChecks', 'finalChecks', 'additionalFinalChecks', 'advisoryCommand', 'repairCommand', 'conflictCommand', 'repairRounds', 'nodeRepairRounds', 'checkPrerequisites', 'repairProtectedPaths', 'completion', 'acceptanceInputs', 'environmentIdentity', 'requiredEvidence']);
   for (const key of Object.keys(value)) if (!allowed.has(key)) fail(key, 'unknown setting');
   if (value.failureInvestigation !== undefined && typeof value.failureInvestigation !== 'boolean') fail('failureInvestigation', 'must be a boolean');
   if (value.quotaReservePercent !== undefined && (!Number.isFinite(value.quotaReservePercent) || Number(value.quotaReservePercent) < 0 || Number(value.quotaReservePercent) >= 100)) fail('quotaReservePercent', 'must be 0..<100');
@@ -228,7 +231,7 @@ export function validateFlowSettings(value: unknown): SettingsProblem[] {
       if (!command.trim() || /[\0\r\n]/.test(command) || !Array.isArray(ids) || !ids.every(id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id))) fail('checkPrerequisites', 'must map check commands to producer ID arrays');
     }
   }
-  for (const key of ['waveChecks', 'finalChecks', 'additionalFinalChecks'] as const) if (value[key] !== undefined &&
+  for (const key of ['waveChecks', 'reusableWaveChecks', 'finalChecks', 'additionalFinalChecks'] as const) if (value[key] !== undefined &&
     (!Array.isArray(value[key]) || !(value[key] as unknown[]).every(v => typeof v === 'string' && !!v.trim() && !v.includes('\0')))) fail(key, 'must be an array of commands');
   if (value.cachePaths !== undefined && (!Array.isArray(value.cachePaths) || !(value.cachePaths as unknown[]).every(safeRelativePath))) fail('cachePaths', 'must contain repository relative paths');
   for (const key of ['advisoryCommand', 'repairCommand', 'conflictCommand']) if (value[key] !== undefined && (typeof value[key] !== 'string' || !(value[key] as string).trim() || (value[key] as string).includes('\0'))) fail(key, 'must be a nonempty command');

@@ -16,12 +16,15 @@ Warm worker slots reuse dependencies; straight chains can reuse their worktree a
 supported agent conversation. Ready nodes need completed dependencies, open gates
 and available slots. Overlapping file ownership serializes work. Failure blocks
 descendants while independent branches continue.
+The next wave can use an idle slot to implement a ready chain. All workers
+quiesce before wave checks, and early edits wait for focused verification and
+integration until the preceding checkpoint finishes.
 
 ## Distinct completion gates
 
 | Fact | Meaning |
 | --- | --- |
-| Task completion | Focused verification passed and the candidate landed on integration; consumers may start immediately. |
+| Task completion | Focused verification passed and the candidate landed on integration. Consumers become eligible once their dependencies and gates are satisfied. |
 | Implementation completion | Every required task in the persisted completion scope completed. |
 | Acceptance | Conclusive checks passed against a frozen assembled identity. |
 | Review | Configured review is off, pending, passed, failed or errored for that identity. |
@@ -48,8 +51,8 @@ flowchart TD
     C --> S[Existing FlowRunner dispatches ready nodes]
     S --> W[Work then focused verification]
     W -->|Conclusive pass| L[Pin candidate; land or resolve conflict markers]
-    L --> T[Complete task; unlock consumers immediately]
-    T --> Q[Wave checkpoint when active units finish]
+    L --> T[Complete task and release its dependency edges]
+    T --> Q[Quiesce workers for wave checkpoint]
     Q -->|Pass; work remains| S
     Q -->|Finding| D[Persist evidence and diagnose]
     W -->|Failure or inconclusive| D
@@ -95,6 +98,9 @@ environment identity. Declare ignored/external inputs using `acceptanceInputs` a
 `environmentIdentity`; undeclared external inputs cannot be inferred. Results
 retain output, explicit outcomes and evidence references. Required evidence files
 retain content hashes through later checks and review.
+Within an execution, an explicitly reusable wave command can satisfy the matching
+final check when identity and evidence match. The final result records its source
+checkpoint.
 
 Source mutation, including commits made during verification or review, invalidates
 results. Changed inputs require renewed affected verification. Configured review

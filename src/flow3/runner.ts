@@ -13,9 +13,9 @@ import { recordPlanningAcceptance } from '../planning/runtime.js';
 import { describeSettingsProblems, validateSettingsPatch, type DagEvent, type FailureKind, type Run, type Task } from '../types.js';
 import { parseVerdict, stripAnsi, type ExecContext, type ExecOutcome, type Executor, type RunnerOptions, type RunSummary } from '../runner.js';
 import type { WorkerSession } from '../agent-session.js';
-import { PHASE_TIMEOUTS, safeRelativePath, type Candidate, type Checkpoint, type FlowSettings, type Phase, type RepairContext, type RepairDecision, type RepairIntent } from './contracts.js';
+import { PHASE_TIMEOUTS, safeRelativePath, type Candidate, type Checkpoint, type CheckResult, type FlowSettings, type Phase, type RepairContext, type RepairDecision, type RepairIntent } from './contracts.js';
 import { acceptanceIdentity, completionScope, evidenceFailure, evidenceArtifacts } from './lifecycle.js';
-import { codexQuota, quotaSignal, QuotaUnavailable, type QuotaProbe, type QuotaReading } from './quota.js';
+import { createCodexQuotaProbe, quotaSignal, QuotaUnavailable, type QuotaProbe, type QuotaReading } from './quota.js';
 import { repairBrief } from './progress.js';
 import { chainWaves, checkGraph, overlaps, promptFor } from './graph.js';
 import { checkScriptCommands, commandMentionsPath, protectedRepairPath, repairDecision, transientProviderFailure } from './repair.js';
@@ -29,6 +29,7 @@ interface Worker {
   session: WorkerSession;
 }
 type CheckOutcome = ExecOutcome & { evidenceRef?: string; artifacts?: Record<string, string> };
+type WaveOverlap = { verificationReady: Promise<void>; workSettled: () => void };
 type Options = RunnerOptions & { executor: Executor };
 const now = () => new Date().toISOString();
 const tail = (text: string, max = 4000) => text.slice(-max);
@@ -58,9 +59,11 @@ export class FlowRunner {
   private settings: FlowSettings;
   private scope = new Set<string>();
   private finalCheckpointId?: string;
+  private lastWave?: Checkpoint;
   private explicitSelection = false;
   private schedulingChanged = false;
   private wakeQuota?: () => void;
+  private readonly codexQuota = createCodexQuotaProbe();
   private budgetReached = false;
   private deadline = 0;
   private logBytes = new Map<string, number>();
@@ -77,7 +80,7 @@ export class FlowRunner {
     this.isRunning = true; this.isStopping = false; this.budgetReached = false;
     this.workers = []; this.integrationPrepared = false; this.integrationTainted = false;
     this.settings = this.state.settings.flow3 ?? {};
-    this.result = null; this.finalCheckpointId = undefined;
+    this.result = null; this.finalCheckpointId = undefined; this.lastWave = undefined;
     this.issues = [];
     this.explicitSelection = scope !== null;
     const saved = this.state.flowState?.completion;
@@ -202,6 +205,7 @@ export class FlowRunner {
         this.event('note', null, `not starting: ${message}`);
       }
     } finally {
+      this.codexQuota.close();
       this.cancelAdvisory?.();
       await this.advisory;
       if (this.advisoryWorker && !this.advisoryWorker.tainted) removeWorktree(this.repo, this.advisoryWorker.path);
@@ -309,7 +313,7 @@ export class FlowRunner {
   private provider(task: Task, cmd: string): string {
     return this.opts.quotaProbe ? 'adapter' : (task.harness === 'codex' || inferHarnessForCmd(cmd)?.name === 'codex' ? 'codex' : 'unsupported');
   }
-  private probe(provider: string) { return this.opts.quotaProbe ?? (provider === 'codex' ? codexQuota : undefined); }
+  private probe(provider: string) { return this.opts.quotaProbe ?? (provider === 'codex' ? this.codexQuota.read : undefined); }
   private requestQuotaWait(provider: string, reason: string, reading?: QuotaReading, confirmed = true): void {
     const wait = this.state.flowState!.quotaWait ??= { provider, reason, reading, confirmed };
     if (confirmed) wait.confirmed = true;
@@ -380,62 +384,109 @@ export class FlowRunner {
       }
     }
     const concurrency = Math.min(64, Math.max(1, this.opts.concurrency ?? this.state.settings.concurrency));
-    for (const wave of chainWaves(this.state, this.scope)) {
-      if (this.stopped() || this.state.flowState?.quotaWait) return;
-      const previouslyDone = new Set(wave.flat().filter(id => this.state.tasks[id].status === 'completed'));
-      const queue = [...wave], running = new Map<Promise<void>, string[]>();
-      const touches = (chain: string[]) => chain.flatMap(id => this.state.tasks[id].node?.touches ?? []);
-      while (queue.length || running.size) {
-        if (!this.stopped() && !this.state.flowState?.quotaWait) for (let i = 0; i < queue.length && running.size < concurrency;) {
-          const chain = queue[i];
-          const pending = chain.find(id => ['pending', 'ready'].includes(this.state.tasks[id].status));
-          if (!pending || !depsMet(this.state.tasks[pending], this.state.tasks) || gateBlocks(this.state.tasks[pending])) { queue.splice(i, 1); continue; }
-          const conflict = [...running.values()].some(other => touches(chain).some(a => touches(other).some(b => overlaps(a, b))));
-          if (conflict) { i++; continue; }
-          queue.splice(i, 1);
-          const promise = this.runChain(chain).finally(() => running.delete(promise));
-          running.set(promise, chain);
+    const waves = chainWaves(this.state, this.scope).map(wave => {
+      const nodes = wave.flat();
+      return {
+        nodes, active: 0, previouslyDone: new Set(nodes.filter(id => this.state.tasks[id].status === 'completed')),
+        queue: wave.map(chain => ({ chain, touches: [...new Set(chain.flatMap(id => this.state.tasks[id].node?.touches ?? []))] })),
+      };
+    });
+    type Wave = typeof waves[number];
+    const running = new Map<Promise<void>, Wave['queue'][number]>();
+    const paused = () => this.stopped() || !!this.state.flowState?.quotaWait;
+    let dispatchError: unknown;
+    let releaseNext: (() => void) | undefined;
+    const dispatch = (wave: Wave, overlap?: { verificationReady: Promise<void>; pendingWork: Promise<void>[] }) => {
+      for (let i = 0; !paused() && i < wave.queue.length && running.size < concurrency;) {
+        const unit = wave.queue[i];
+        const id = unit.chain.find(id => ['pending', 'ready'].includes(this.state.tasks[id].status));
+        const task = id && this.state.tasks[id];
+        if (!task || !depsMet(task, this.state.tasks) || gateBlocks(task)) {
+          // In the next wave a producer can still be landing.
+          if (overlap) i++;
+          else wave.queue.splice(i, 1);
+          continue;
         }
-        if (!running.size) break;
-        try { await Promise.race(running.keys()); }
-        catch (error) {
+        const saved = task.nodeState;
+        if (overlap && (checkpointRepair(task) || saved?.candidate || saved?.repairBaseline || saved?.verificationCorrection ||
+          saved?.dependencyWork || saved?.quotaCapture || saved?.quotaWork)) { i++; continue; }
+        if ([...running.values()].some(other => unit.touches.some(a => other.touches.some(b => overlaps(a, b))))) { i++; continue; }
+        wave.queue.splice(i, 1);
+        wave.active++;
+        let early: WaveOverlap | undefined;
+        if (overlap) {
+          let workSettled!: () => void;
+          overlap.pendingWork.push(new Promise<void>(resolve => { workSettled = resolve; }));
+          early = { verificationReady: overlap.verificationReady, workSettled };
+        }
+        const promise = this.runChain(unit.chain, early).catch(error => {
+          dispatchError ??= error;
           this.isStopping = true;
-          for (const cancel of [...this.cancels]) cancel();
-          await Promise.allSettled(running.keys());
-          throw error;
-        }
+          for (const cancel of this.cancels) cancel();
+        }).finally(() => { early?.workSettled(); wave.active--; running.delete(promise); });
+        running.set(promise, unit);
       }
-      // All active workers finish before checking the shared integration branch.
-      if (wave.flat().some(id => !previouslyDone.has(id) && this.state.tasks[id].status === 'completed') && !this.stopped() && !this.state.flowState?.quotaWait) {
-        let check = await this.checkpoint('wave', wave.flat());
-        this.reopenProducers(check.results.flatMap(r => r.decision?.action === 'defer' ? r.decision.requires ?? [] : []));
-        while (!check.passed && this.canRepair() && this.repairCommand() && this.repairable(check) && !this.stopped()) {
-          const fix = this.addFix(check);
-          await this.runChain([fix.id]);
-          if (fix.status !== 'completed') break;
-          check = await this.checkpoint('wave', wave.flat());
+    };
+    try {
+      for (const [index, wave] of waves.entries()) {
+        if (paused()) break;
+        const next = waves[index + 1];
+        const overlap = { verificationReady: new Promise<void>(resolve => { releaseNext = resolve; }), pendingWork: [] as Promise<void>[] };
+        while (!paused()) {
+          dispatch(wave);
+          if (!wave.active) break;
+          // Use an idle slot for *work* in the next wave. Leave queued current-wave
+          // work priority so an early chain cannot hold a conflicting file claim.
+          if (next && !wave.queue.length && !this.schedulingChanged) dispatch(next, overlap);
+          await Promise.race(running.keys());
         }
+        if (paused()) break;
+        // Implementations can share ignored caches with acceptance. Quiesce the
+        // early workers before checking, while keeping their edits unverified.
+        await Promise.all(overlap.pendingWork);
+        if (paused()) break;
+        if (wave.nodes.some(id => !wave.previouslyDone.has(id) && this.state.tasks[id].status === 'completed')) {
+          await this.waveCheckpoint(wave.nodes);
+        }
+        releaseNext?.();
+        releaseNext = undefined;
       }
+    } catch (error) {
+      dispatchError ??= error;
+      this.isStopping = true;
+      for (const cancel of this.cancels) cancel();
+    } finally {
+      releaseNext?.();
+      await Promise.all(running.keys());
+    }
+    if (dispatchError !== undefined) throw dispatchError;
+  }
+  private async waveCheckpoint(nodes: string[]): Promise<void> {
+    let check = await this.checkpoint('wave', nodes);
+    this.reopenProducers(check.results.flatMap(r => r.decision?.action === 'defer' ? r.decision.requires ?? [] : []));
+    while (!check.passed && this.canRepair() && this.repairCommand() && this.repairable(check) && !this.stopped() && !this.state.flowState?.quotaWait) {
+      const fix = this.addFix(check);
+      await this.runChain([fix.id]);
+      if (fix.status !== 'completed') break;
+      check = await this.checkpoint('wave', nodes);
     }
   }
-  private async runChain(chain: string[]): Promise<void> {
+  private async runChain(chain: string[], early?: WaveOverlap): Promise<void> {
     const worker = this.worker();
     worker.session = {};
     try {
-      this.reset(worker);
       for (const id of chain) {
         const task = this.state.tasks[id];
         if (task.status === 'completed') continue;
         if (this.stopped() || this.state.flowState?.quotaWait || !['pending', 'ready'].includes(task.status) || !depsMet(task, this.state.tasks) || gateBlocks(task)) break;
-        const done = await this.node(task, worker);
+        const done = await this.node(task, worker, early);
         if (!done) break;
-        // Keep the same worktree, warm environment and harness session through a straight chain.
-        this.reset(worker);
+        early = undefined;
       }
     } finally { worker.busy = false; }
   }
 
-  private async node(task: Task, worker: Worker): Promise<boolean> {
+  private async node(task: Task, worker: Worker, early?: WaveOverlap): Promise<boolean> {
     this.active.add(task.id);
     const attemptLimit = Math.min(2, Math.max(1, task.maxAttempts));
     try {
@@ -481,17 +532,22 @@ export class FlowRunner {
         try {
           if (!worker.prepared) {
             const prepare = this.opts.prepareCommand?.(task) ?? task.prepareCmd ?? this.state.settings.worktreePrepareCmd;
-            if (prepare) await this.phase(task, 'setup', prepare, worker.path, worker);
+            if (prepare) {
+              this.reset(worker);
+              await this.phase(task, 'setup', prepare, worker.path, worker);
+            }
             worker.prepared = true;
           }
           if (!base) {
+            this.reset(worker);
             if (continuation) {
               const restored = git(worker.path, ['reset', '--hard', continuation.commit]);
               if (restored.code) throw failure('Cannot restore interrupted source: ' + restored.stderr, 'worktree');
             } else if (dependencyWork) {
               const restored = git(worker.path, ['cherry-pick', '--no-commit', dependencyWork.commit]);
               if (restored.code) { git(worker.path, ['cherry-pick', '--abort']); throw failure('Saved prerequisite edits conflict with integrated producers; source preserved', 'integration'); }
-            } else this.reset(worker); base = git(worker.path, ['rev-parse', 'HEAD']).stdout;
+            }
+            base = git(worker.path, ['rev-parse', 'HEAD']).stdout;
           }
           const selected = planAttempt(task.harnessChain ?? this.state.settings.harnessChain, task.attemptsInCycle);
           const preset = selected?.harness;
@@ -508,6 +564,11 @@ export class FlowRunner {
           const output = checkpointRepair(task)
             ? await this.guardedRepair(task, worker, cmd)
             : await this.phase(workTask, 'work', cmd, worker.path, worker, task);
+          if (early) {
+            early.workSettled();
+            await early.verificationReady;
+          }
+          if (this.isStopping) throw failure('Stopped before verification', 'killed');
           delete task.nodeState!.quotaWork; continuation = undefined;
           delete task.nodeState!.dependencyWork;
           (task.milestones ??= {}).implementedAt = now();
@@ -528,6 +589,10 @@ export class FlowRunner {
           await this.land(task, candidate);
           return this.complete(task);
         } catch (error) {
+          if (early) {
+            early.workSettled();
+            await early.verificationReady;
+          }
           if (task.nodeState?.candidate) throw error; // landing is never an implementation retry
           task.lastRejection = error instanceof Error ? error.message : String(error);
           task.failureKind = (error as { kind?: FailureKind }).kind ?? 'exit';
@@ -583,7 +648,10 @@ export class FlowRunner {
       task.result = tail(error instanceof Error ? error.message : String(error)); task.lastRejection = task.result;
       this.event(this.isStopping ? 'task-killed' : 'task-fail', task.id, task.result);
       return false;
-    } finally { this.active.delete(task.id); this.save(); }
+    } finally {
+      this.active.delete(task.id);
+      if (task.status !== 'completed') this.save();
+    }
   }
   /** Resume verification of saved repair edits without another coding dispatch or allowance. */
   private async recoverRepair(task: Task, worker: Worker): Promise<boolean> {
@@ -611,6 +679,7 @@ export class FlowRunner {
     const preserved = git(path, ['-c', 'user.name=DAG Orchestrator', '-c', 'user.email=dag@localhost', 'commit-tree', tree.stdout, '-p', baseline.head, '-m', `dag: preserve interrupted repair ${task.id}`]);
     if (preserved.code) throw failure(`Cannot preserve recovered source: ${preserved.stderr}`, 'integration');
     const commit = preserved.stdout;
+    this.reset(worker);
     const reset = git(worker.path, ['reset', '--hard', commit]);
     if (reset.code) throw failure(`Cannot restore recovered source: ${reset.stderr}`, 'integration');
     task.status = 'running'; this.save();
@@ -704,6 +773,7 @@ export class FlowRunner {
   private async resumeCorrectedVerification(task: Task, worker: Worker): Promise<boolean> {
     const saved = task.nodeState!.verificationCorrection!;
     if (this.recovery.orphanPids.length) throw failure('Verification correction recovery held: orphan executors need inspection', 'worktree');
+    this.reset(worker);
     const restored = git(worker.path, ['reset', '--hard', saved.work.commit]);
     if (restored.code) throw failure(`Cannot restore corrected verification source: ${restored.stderr}`, 'worktree');
     this.assertVerificationCorrection(task, worker.path);
@@ -834,9 +904,10 @@ export class FlowRunner {
 
   private async phase(task: Task, phase: Phase, command: string, cwd: string, worker?: Worker, observed = task, tokens: Partial<ExecContext> = {}): Promise<CheckOutcome> {
     let evidenceRef: string | undefined;
+    const started = Date.now();
     const priorArtifacts = ['verify', 'checkpoint', 'integration'].includes(phase) ? evidenceArtifacts(command, this.settings, cwd) : undefined;
-    const checkedSource = phase === 'verify' ? { head: git(cwd, ['rev-parse', 'HEAD']).stdout, files: hash(JSON.stringify([...snapshot(cwd)])) } : undefined;
-    const started = Date.now(); let lastOutput = started, finished = false, settled = false;
+    const checkedSource = phase === 'verify' ? { head: git(cwd, ['rev-parse', 'HEAD']).stdout, files: snapshotDigest(cwd) } : undefined;
+    const launchTime = Date.now(); let lastOutput = launchTime, finished = false, settled = false;
     let kill: (() => void) | undefined, rejectPhase: (error: Error) => void = () => {};
     let killed = false;
     const killOnce = () => { if (!killed && kill) { killed = true; try { kill(); } catch { /* already exited */ } } };
@@ -848,7 +919,7 @@ export class FlowRunner {
     const cancel = () => abort(failure('Stopped', 'killed'));
     this.cancels.add(cancel);
     if (phase === 'advisory') this.cancelAdvisory = cancel;
-    this.event('note', observed.id, `phase ${phase} start ${new Date(started).toISOString()} timeout=${timeout}ms idle=${idle}ms`);
+    this.event('note', observed.id, `phase ${phase} start ${new Date(started).toISOString()} timeout=${timeout}ms idle=${idle}ms${launchTime > started ? ` preflight=${launchTime - started}ms` : ''}`);
     const aborted = new Promise<never>((_, reject) => { rejectPhase = reject; });
     const timer = setTimeout(() => abort(failure(`${phase} timed out after ${timeout}ms`, 'timeout')), timeout || PHASE_TIMEOUTS[phase]);
     const watchdog = setInterval(() => {
@@ -881,7 +952,7 @@ export class FlowRunner {
           finishedAt: now(), source: checkedSource?.head ?? git(cwd, ['rev-parse', 'HEAD']).stdout,
           exitCode: outcome.exitCode, output: outcome.output, outputDigest: hash(outcome.output) });
       }
-      if (checkedSource && (checkedSource.head !== git(cwd, ['rev-parse', 'HEAD']).stdout || checkedSource.files !== hash(JSON.stringify([...snapshot(cwd)])))) throw failure('Frozen source changed during verification');
+      if (checkedSource && (checkedSource.head !== git(cwd, ['rev-parse', 'HEAD']).stdout || checkedSource.files !== snapshotDigest(cwd))) throw failure('Frozen source changed during verification');
       if (outcome.exitCode !== 0 && (phase === 'work' || phase === 'repair') && quotaSignal(outcome.output))
         throw Object.assign(failure('Harness reported quota exhaustion', 'interrupted'), { quotaProvider: this.provider(observed, command), remainingMs: Math.max(0, timeout - (Date.now() - started)) });
       if (outcome.exitCode !== 0) throw failure(`${phase} exit ${outcome.exitCode}: ${tail(outcome.output)}`);
@@ -889,7 +960,7 @@ export class FlowRunner {
         const packageFile = join(cwd, 'package.json');
         const scripts = existsSync(packageFile) ? JSON.parse(readFileSync(packageFile, 'utf8')).scripts ?? {} : {};
         const expanded = checkScriptCommands([command], scripts).join(' ; ');
-        const problem = evidenceFailure(command, outcome, this.settings, cwd, started, expanded, priorArtifacts);
+        const problem = evidenceFailure(command, outcome, this.settings, cwd, launchTime, expanded, priorArtifacts);
         if (problem) throw failure(problem);
         for (const corrected of this.correctedTasks()) if (command === this.localVerification(corrected)) {
           const name = corrected.node!.local_check!.behavior.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -944,9 +1015,10 @@ export class FlowRunner {
     const land = async () => {
       if (this.stopped()) throw failure('Stopped before landing', 'killed');
       const path = this.integration!.path;
-      task.diffBase = git(path, ['rev-parse', 'HEAD']).stdout;
+      const head = git(path, ['rev-parse', 'HEAD']).stdout;
       // A crash after merge but before completion cannot cost another implementation attempt.
       if (git(path, ['merge-base', '--is-ancestor', candidate.commit, 'HEAD']).code !== 0) {
+        task.diffBase = head;
         const result = git(path, ['-c', 'user.name=DAG Orchestrator', '-c', 'user.email=dag@localhost', '-c', 'core.hooksPath=', 'merge', '--no-ff', '--no-commit', candidate.commit], undefined, this.settings.phaseTimeouts?.land ?? PHASE_TIMEOUTS.land);
         if (result.code) {
           const conflicts = git(path, ['diff', '--name-only', '--diff-filter=U']).stdout.split('\n').filter(Boolean);
@@ -973,9 +1045,18 @@ export class FlowRunner {
           if (committed.code) throw Error(committed.stderr || committed.stdout);
         }
         catch (error) { git(path, ['merge', '--abort']); throw failure(String(error), 'merge'); }
+        task.diffHead = git(path, ['rev-parse', 'HEAD']).stdout;
+      } else if (candidate.commit !== candidate.base) {
+        const merges = git(path, ['log', '--first-parent', '--merges', '--fixed-strings', `--grep=dag: integrate ${task.id}`, '--format=%H%x09%P%x09%s']);
+        if (merges.code) throw failure(`Cannot recover landed diff: ${merges.stderr}`, 'integration');
+        const match = merges.stdout.split('\n').map(line => line.split('\t')).find(([, parents, subject]) =>
+          subject === `dag: integrate ${task.id}` && parents.split(' ')[1] === candidate.commit);
+        task.diffBase = match ? match[1].split(' ')[0] : head;
+        task.diffHead = match?.[0] ?? head;
+      } else {
+        task.diffBase = head;
+        task.diffHead = head;
       }
-      task.diffHead = git(path, ['rev-parse', 'HEAD']).stdout;
-      this.save();
     };
     task.integrationQueuedAt = new Date(queued).toISOString(); this.save();
     const operation = this.landing.then(async () => {
@@ -994,13 +1075,15 @@ export class FlowRunner {
     return operation;
   }
 
-  private commands(kind: 'wave' | 'final'): string[] {
+  private commands(kind: 'wave' | 'final', waveCommands?: string[]): string[] {
     const authored = kind === 'wave' ? this.settings.waveChecks : this.settings.finalChecks;
-    const pkg = join(this.integration!.path, 'package.json');
-    const scripts = existsSync(pkg) ? JSON.parse(readFileSync(pkg, 'utf8')).scripts ?? {} : {};
-    const detected = (kind === 'wave' ? ['build', 'typecheck'] : ['build', 'typecheck', 'test', 'verify:spec']).filter(name => scripts[name]).map(name => `npm run ${name}`);
-    const commands = authored ?? detected;
-    return kind === 'wave' ? commands : [...new Set([...this.commands('wave'), ...commands, ...(this.settings.additionalFinalChecks ?? []),
+    const detected = () => {
+      const pkg = join(this.integration!.path, 'package.json');
+      const scripts = existsSync(pkg) ? JSON.parse(readFileSync(pkg, 'utf8')).scripts ?? {} : {};
+      return (kind === 'wave' ? ['build', 'typecheck'] : ['build', 'typecheck', 'test', 'verify:spec']).filter(name => scripts[name]).map(name => `npm run ${name}`);
+    };
+    const commands = authored ?? detected();
+    return kind === 'wave' ? commands : [...new Set([...(waveCommands ?? this.commands('wave')), ...commands, ...(this.settings.additionalFinalChecks ?? []),
       ...this.correctedTasks().flatMap(t => [t.nodeState!.verificationCorrection!.original, this.localVerification(t)]),
       ...[...this.scope].filter(id => this.state.tasks[id].status === 'completed' && !checkpointRepair(this.state.tasks[id])).map(id => this.state.tasks[id].node!.verify)])];
   }
@@ -1009,6 +1092,8 @@ export class FlowRunner {
     const checkpoint: Checkpoint = { id: randomUUID(), kind, head: git(path, ['rev-parse', 'HEAD']).stdout, nodes,
       results: [], passed: false, outcome: 'running' };
     if (kind === 'final') this.finalCheckpointId = checkpoint.id;
+    const lastWave = this.lastWave;
+    this.lastWave = undefined;
     const task = this.control(`${kind} checkpoint`);
     try {
       for (const corrected of this.correctedTasks()) this.assertVerificationCorrection(corrected, path);
@@ -1016,11 +1101,16 @@ export class FlowRunner {
         await this.phase(task, 'setup', this.state.settings.worktreePrepareCmd, path);
         this.integrationPrepared = true;
       }
-      const commands = this.commands(kind);
+      const waveCommands = this.commands('wave');
+      const commands = kind === 'wave' ? waveCommands : this.commands(kind, waveCommands);
       checkpoint.identity = this.identity(path, commands);
+      const reusable = new Set(this.settings.reusableWaveChecks);
+      const sameWave = kind === 'final' && lastWave?.passed && lastWave.head === checkpoint.head &&
+        waveCommands.some(command => reusable.has(command)) && !this.sourceDirty(path) &&
+        lastWave.identity?.digest === this.identity(path, waveCommands).digest ? lastWave : undefined;
       this.state.flowState!.checkpoints.push(checkpoint); this.save();
       if (!commands.length) checkpoint.results.push({ command: `${kind}Checks`, passed: false, output: `No ${kind} checks configured or detected; configure flow3.${kind}Checks` });
-      if (kind === 'final' && !this.commands('wave').length) checkpoint.results.push({ command: 'waveChecks', passed: false, output: 'Configure build/typecheck wave commands in flow3.waveChecks' });
+      if (kind === 'final' && !waveCommands.length) checkpoint.results.push({ command: 'waveChecks', passed: false, output: 'Configure build/typecheck wave commands in flow3.waveChecks' });
       if (kind === 'final' && !(this.settings.finalChecks?.length ?? this.detectFinalChecks().length) && !this.settings.additionalFinalChecks?.length) checkpoint.results.push({ command: 'finalChecks', passed: false, output: 'Configure full integration/tests/spec checks in flow3.finalChecks' });
       for (const command of commands) {
         if (this.stopped()) { checkpoint.results.push({ command, passed: false, output: 'Interrupted before execution', outcome: 'interrupted' }); break; }
@@ -1032,6 +1122,13 @@ export class FlowRunner {
           continue;
         }
         try {
+          const prior = reusable.has(command) && sameWave?.results.find(result => result.command === command && result.outcome === 'passed' &&
+            result.passed && result.exitCode === 0 && result.identity === sameWave.identity?.digest);
+          if (prior && this.waveEvidenceMatches(prior, checkpoint.head, path)) {
+            checkpoint.results.push({ ...prior, identity: checkpoint.identity.digest, reusedFrom: sameWave!.id });
+            this.event('note', null, `Reused wave check at unchanged acceptance inputs: ${command}`);
+            continue;
+          }
           const result = await this.phase(task, kind === 'wave' ? 'checkpoint' : 'integration', command, path);
           if (this.identity(path, commands).digest !== checkpoint.identity.digest || this.sourceDirty(path)) throw Error('Frozen acceptance inputs or source changed during checks');
           checkpoint.results.push({ command, passed: true, output: tail(result.output), outcome: 'passed', identity: checkpoint.identity.digest, evidenceRef: result.evidenceRef, exitCode: result.exitCode, outputDigest: hash(result.output), artifacts: result.artifacts });
@@ -1074,13 +1171,26 @@ export class FlowRunner {
     }
     checkpoint.passed = checkpoint.results.length > 0 && checkpoint.results.every(r => r.passed) && !this.stopped();
     checkpoint.outcome = this.stopped() ? 'interrupted' : checkpoint.passed ? 'passed' : 'failed';
-    if (kind === 'final' && checkpoint.passed) for (const id of this.scope) {
-      const node = this.state.tasks[id];
-      if (node.status === 'completed') recordPlanningAcceptance(this.state, node, hash(JSON.stringify(checkpoint)));
+    if (kind === 'final' && checkpoint.passed && this.state.planning && this.state.planningState) {
+      const checkpointDigest = hash(JSON.stringify(checkpoint));
+      for (const id of this.scope) {
+        const node = this.state.tasks[id];
+        if (node.status === 'completed') recordPlanningAcceptance(this.state, node, checkpointDigest);
+      }
     }
+    if (kind === 'wave' && checkpoint.passed) this.lastWave = checkpoint;
     if (!this.state.flowState!.checkpoints.some(c => c.id === checkpoint.id)) this.state.flowState!.checkpoints.push(checkpoint);
     this.event('note', null, `${kind} checkpoint ${checkpoint.passed ? 'pass' : 'fail'} at ${checkpoint.head}`); this.save();
     return checkpoint;
+  }
+  private waveEvidenceMatches(result: CheckResult, head: string, path: string): boolean {
+    if (JSON.stringify(result.artifacts) !== JSON.stringify(evidenceArtifacts(result.command, this.settings, path))) return false;
+    if (!result.evidenceRef) return !this.opts.file;
+    try {
+      const recorded = JSON.parse(readFileSync(result.evidenceRef, 'utf8'));
+      return recorded.phase === 'checkpoint' && recorded.source === head && recorded.command === result.command &&
+        recorded.exitCode === 0 && recorded.outputDigest === result.outputDigest && hash(recorded.output) === result.outputDigest;
+    } catch { return false; }
   }
   private canRepair(): boolean { return this.state.flowState!.repairRound < (this.settings.repairRounds ?? 2); }
   private repairable(check: Checkpoint): boolean {
@@ -1310,15 +1420,18 @@ export class FlowRunner {
       flow.review.results = results;
       for (const owner of reviews) {
         reviewing = owner.id;
-        const spec = `Review accepted identity ${JSON.stringify(check.identity)} against requirements ${JSON.stringify(this.state.planning?.manifest ?? this.state.objective)}. ${JSON.stringify(tasks.map(t => ({ id: t.id, goal: t.node?.goal })))}\nReview scope: ${owner.id}. Inspect integrated source and report concrete evidence. Do not modify files. A negative analytical outcome is not inherently a defect. End with VERDICT: PASS or VERDICT: FAIL: reason.`;
-        const base = this.state.settings.finalReview === 'per-task' ? owner.diffBase : flow.integrationBase;
-        const diff = git(this.integration!.path, ['diff', base ?? check.head, check.head]).stdout;
+        const perTask = this.state.settings.finalReview === 'per-task';
+        const scope = (perTask ? [owner] : tasks).map(t => ({ id: t.id, goal: t.node?.goal }));
+        const spec = `Review accepted identity ${JSON.stringify(check.identity)} against requirements ${JSON.stringify(this.state.planning?.manifest ?? this.state.objective)}. ${JSON.stringify(scope)}\nReview scope: ${owner.id}. Inspect the scoped diff and the final integrated source, including any interactions that affect the scope, and report concrete evidence. Do not modify files. A negative analytical outcome is not inherently a defect. End with VERDICT: PASS or VERDICT: FAIL: reason.`;
+        const head = (perTask ? owner.diffHead : undefined) ?? check.head;
+        const base = (perTask ? owner.diffBase : flow.integrationBase) ?? head;
+        const diff = git(this.integration!.path, ['diff', base, head]).stdout;
         const directory = this.opts.file ? join(runPaths(this.opts.file).dir, 'reviews') : join(tmpdir(), `dag-flow3-review-${this.state.id}`);
         mkdirSync(directory, { recursive: true });
         const diffFile = join(directory, `flow3-${check.id}-${owner.id}.diff`); writeFileSync(diffFile, diff);
         const result = await this.phase({ ...owner, spec }, 'review', command, this.integration!.path, undefined, owner,
-          { diffFile, diffBase: base ?? check.head, diffHead: check.head, diffStat: git(this.integration!.path, ['diff', '--stat', base ?? check.head, check.head]).stdout,
-            files: git(this.integration!.path, ['diff', '--name-only', base ?? check.head, check.head]).stdout });
+          { diffFile, diffBase: base, diffHead: head, diffStat: git(this.integration!.path, ['diff', '--stat', base, head]).stdout,
+            files: git(this.integration!.path, ['diff', '--name-only', base, head]).stdout });
         output += result.output + '\n'; flow.review.output = output; this.save();
 
         if (changed()) throw Error('Frozen acceptance inputs or source changed during review');
@@ -1374,10 +1487,32 @@ export class FlowRunner {
   }
 }
 
-/** Snapshot source identities only during conflict resolution, including new files. */
+/** Snapshot source identities, including new files. */
+function snapshotPaths(path: string): Set<string> {
+  const names = git(path, ['ls-files', '-z', '--cached', '--others', '--exclude-standard']);
+  if (names.code) throw failure(`Cannot list source for verification: ${names.stderr}`, 'worktree');
+  return new Set(names.stdout.split('\0').filter(Boolean));
+}
+
+/** Hash verification inputs directly without retaining a digest and JSON entry per file. */
+function snapshotDigest(path: string): string {
+  const source = createHash('sha256');
+  for (const name of snapshotPaths(path)) {
+    const file = join(path, name);
+    const stat = lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) {
+      source.update(JSON.stringify([name, 'deleted']));
+      continue;
+    }
+    const bytes = stat.isSymbolicLink() ? readlinkSync(file, { encoding: 'buffer' }) : readFileSync(file);
+    source.update(JSON.stringify([name, stat.mode, bytes.length]));
+    source.update(bytes);
+  }
+  return source.digest('hex');
+}
+
 function snapshot(path: string): Map<string, string> {
-  const names = git(path, ['ls-files', '-z', '--cached', '--others', '--exclude-standard']).stdout.split('\0').filter(Boolean);
-  return new Map([...new Set(names)].map(name => {
+  return new Map([...snapshotPaths(path)].map(name => {
     const file = join(path, name);
     return [name, existsSync(file) ? lstatSync(file).isSymbolicLink() ? hash(readlinkSync(file)) : hash(readFileSync(file)) : '(deleted)'];
   }));

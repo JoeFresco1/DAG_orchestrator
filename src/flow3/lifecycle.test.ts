@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { appendFileSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DagRunner, type Executor } from '../runner.js';
 import { gitRepo } from '../test-helpers.js';
@@ -332,6 +332,73 @@ test('a later check cannot erase required evidence and inherit the earlier pass'
   });
   await reviewed.start(); assert.equal(reviewed.result?.flow3?.acceptanceStatus, 'failed'); assert.equal(reviewed.result?.flow3?.reviewStatus, 'error');
 
+});
+
+test('declared deterministic wave checks reuse matching evidence for final acceptance within one execution', async () => {
+  const f = fixture([node('a')], { waveChecks: ['reusable', 'fresh'], reusableWaveChecks: ['reusable'] });
+  const calls: string[] = [];
+  const execute: Executor = async (_task, ctx, cmd) => {
+    calls.push(`${ctx.env?.DAG_PHASE} ${cmd}`);
+    return ok;
+  };
+  const r = make(f, execute);
+  await r.start();
+  assert.equal(r.result?.flow3?.passed, true);
+  assert.deepEqual(calls.filter(call => /(?:reusable|fresh)$/.test(call)), ['checkpoint reusable', 'checkpoint fresh', 'integration fresh']);
+  const [wave, final] = loadRun(f.file).flowState!.checkpoints;
+  assert.equal(final.results[0].reusedFrom, wave.id);
+  assert.equal(final.results[0].evidenceRef, wave.results[0].evidenceRef);
+  assert.equal(final.results[0].identity, final.identity?.digest);
+
+  const resumed = make(f, execute);
+  await resumed.start();
+  assert.equal(resumed.result?.flow3?.passed, true);
+  assert.ok(calls.includes('integration reusable'));
+  assert.equal(f.run.flowState!.checkpoints.at(-1)!.results[0].reusedFrom, undefined);
+});
+
+test('changed wave evidence forces a fresh integrated execution of a reusable check', async () => {
+  const f = fixture([node('a')], {
+    waveChecks: ['first', 'reusable'], reusableWaveChecks: ['reusable'],
+    requiredEvidence: { reusable: ['node_modules/evidence.txt'] },
+  });
+  appendFileSync(join(f.repo, '.gitignore'), '\nnode_modules/\n');
+  git(f.repo, ['add', '.gitignore']); git(f.repo, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'ignore evidence output']);
+  let finalRuns = 0;
+  const r = make(f, async (_task, ctx, cmd) => {
+    const evidence = join(ctx.cwd!, 'node_modules', 'evidence.txt');
+    const integrated = ctx.env?.DAG_PHASE === 'integration';
+    if (cmd === 'first' && integrated) writeFileSync(evidence, 'changed evidence');
+    if (cmd === 'reusable') {
+      mkdirSync(join(ctx.cwd!, 'node_modules'), { recursive: true });
+      writeFileSync(evidence, integrated ? 'fresh final evidence' : 'wave evidence');
+      if (integrated) finalRuns++;
+    }
+    return ok;
+  });
+  await r.start();
+  assert.equal(r.result?.flow3?.passed, true);
+  assert.equal(finalRuns, 1);
+  assert.equal(f.run.flowState!.checkpoints.at(-1)!.results.find(result => result.command === 'reusable')?.reusedFrom, undefined);
+});
+
+test('per-task review receives only the landed task diff and still inspects the final tree', async () => {
+  const f = fixture([node('a'), node('b', ['a'])]);
+  f.run.settings.finalReview = 'per-task';
+  f.run.settings.finalReviewCmd = 'review';
+  const reviewed: string[] = [];
+  const r = make(f, async (task, ctx, cmd) => {
+    if (cmd !== 'review') return ok;
+    assert.equal(ctx.files, `${task.id}.txt`);
+    const diff = readFileSync(ctx.diffFile!, 'utf8');
+    assert.match(diff, new RegExp(`diff --git a/${task.id}\\.txt b/${task.id}\\.txt`));
+    assert.equal(readFileSync(join(ctx.cwd!, 'b.txt'), 'utf8'), 'b');
+    reviewed.push(task.id);
+    return { exitCode: 0, output: 'VERDICT: PASS: scoped change reviewed on integrated source' };
+  });
+  await r.start();
+  assert.equal(r.result?.flow3?.passed, true);
+  assert.deepEqual(reviewed, ['a', 'b']);
 });
 
 test('per-task review reports actual coverage and cannot pass an empty required review', async () => {
