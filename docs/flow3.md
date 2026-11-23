@@ -346,7 +346,8 @@ invalidate results. Node verification also rejects source mutation.
 against the accepted integration identity with the existing reviewer command and
 explicit verdict protocol. Fresh verification and review run on subsequent execution;
 an earlier pass is never copied to a changed identity. Review failures retain their
-output and hold completion for adjudication against requirements and evidence.
+output and hold completion until fresh review passes. An explicit rejection can
+enter the bounded investigation and repair path described below.
 Per-task reviewers receive each task's landed diff and inspect the final integrated
 tree for interactions affecting that task.
 Reviewer prose does not itself authorize a source modification. Standalone review
@@ -433,8 +434,16 @@ candidate commit object. A further crash can resume verification of the same
 saved edits without another coding dispatch or repair charge. Focused sibling
 checks are limited to owners that are still accepted at verification time.
 
-Unclassified local-verification and checkpoint failures now receive a last-resort
-LLM investigation when a repair harness and remaining repair allowance exist.
+Flow 3 handles failures with known recovery actions first. An unfamiliar worker
+failure can go straight to the recovery LLM with its saved workspace. A concrete
+worker failure still uses its normal implementation retry first and can ask for
+diagnosis if those attempts are spent. Recovery requires a repair harness and
+remaining node repair allowance. The investigator works from the original task
+scope and the runner rejects partial edits outside that scope or changes to
+frozen acceptance inputs before requesting diagnosis. A confirmed defect uses
+the existing in-place repair and the task's original verification before landing.
+
+Unclassified local-verification and checkpoint failures use the same investigator.
 This defaults on; `flow3.failureInvestigation: false` disables it. The command is
 the existing configured/inferred repair harness. `phaseTimeouts.investigate`
 defaults to 60 seconds and cannot exceed 60 seconds or the remaining run deadline.
@@ -458,8 +467,18 @@ never dispatched again for that identity. Investigator PIDs participate in the
 existing orphan inspection/cleanup. Independent work keeps its existing slots.
 Environment/authentication/quota failures, human approvals, known dependency
 problems, acceptance gaps, oversized work and exhausted repair budgets retain
-their established routing. This is diagnosis of unfamiliar check failures, not
-runtime decomposition or permission to alter tests, requirements or acceptance.
+their established routing.
+
+An explicit final-review rejection can use the same investigator. The reviewer
+cites an exact repository file, and the investigator confirms a concrete defect
+with a quote from the rejection and a matching excerpt from that file. Flow 3
+requires one completed owner and an editable file. It can dispatch one such
+repair per run using a round from the existing checkpoint repair pool. The repair
+may edit only that file. The runner reruns the final checks and independent review
+on the resulting source, and the original rejection remains in review history.
+Disputed findings, protected inputs, missing verdicts, and reviewer execution
+failures hold for inspection. The recovery and follow-up review respect any
+configured quota reserve. `failureInvestigation: false` disables this route.
 
 Validation: `npm test` passed all 587 tests in 40 suites. The nine investigation
 regressions simulate LLM responses while running real behavioral checks, Git

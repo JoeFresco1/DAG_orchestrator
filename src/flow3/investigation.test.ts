@@ -62,6 +62,124 @@ test('last-resort simulated LLM diagnoses an unfamiliar failure; real checks and
   assert.equal(git(f.cwd, ['show', `dag/${f.run.id}:amount.mjs`]).stdout, fixed.trim());
 });
 
+function workRecoveryFixture(mode: 'unknown' | 'exhausted' | 'retry' | 'protected' | 'unowned' | 'auth' | 'dispute' | 'quota') {
+  const f = fixture(mode === 'protected' ? { repairProtectedPaths: ['amount.mjs'] } : mode === 'quota' ? { quotaReservePercent: 5 } : {});
+  delete f.run.tasks.peer;
+  f.run.tasks.amount.model = 'selected-model';
+  f.run.tasks.amount.variant = 'xhigh';
+  f.run.settings.concurrency = 1;
+  const real = shellExecutor(f.cwd), calls: string[] = [];
+  const diagnostic = mode === 'exhausted' || mode === 'retry' ? 'AssertionError: amount rejected' : 'Unexpected application worker exit';
+  const note = '// Useful implementation already saved\n';
+  const quotaProbe = mode === 'quota' ? async () => ({ observedAt: Date.now(), remainingPercent: calls.includes('investigate') ? 5 : 80 }) : undefined;
+  const runner = new DagRunner(f.run, { cwd: f.cwd, file: f.file, quotaProbe, persist: state => saveRun(state, f.file), executor: async (task, context, command) => {
+    const phase = context.env!.DAG_PHASE!, cwd = context.cwd!;
+    calls.push(phase);
+    if (phase === 'work') {
+      if (mode === 'retry' && calls.filter(call => call === 'work').length > 1) {
+        writeFileSync(join(cwd, 'amount.mjs'), fixed + note);
+        return ok;
+      }
+      writeFileSync(join(cwd, 'amount.mjs'), broken + note);
+      if (mode === 'unowned') writeFileSync(join(cwd, 'not-owned.txt'), 'keep for inspection');
+      return { exitCode: 1, output: mode === 'auth' ? 'HTTP 401 authentication failed' : diagnostic };
+    }
+    if (phase === 'investigate') {
+      assert.equal(context.readOnly, true);
+      assert.equal(task.model, 'selected-model');
+      assert.equal(task.variant, 'xhigh');
+      assert.match(readFileSync(join(cwd, 'amount.mjs'), 'utf8'), /Useful implementation already saved/);
+      const persisted = loadRun(f.file).flowState!;
+      const claim = Object.values(persisted.investigations!).at(-1)!;
+      assert.equal(claim.status, 'started');
+      const response = mode === 'dispute' ? { action: 'hold', fingerprint: claim.fingerprint, reason: 'Cause is inconclusive' }
+        : { ...proposal(f), diagnostic, fingerprint: claim.fingerprint };
+      writeFileSync(context.reviewOutputFile!, JSON.stringify(response));
+      return ok;
+    }
+    if (phase === 'repair') {
+      assert.equal(task.model, 'selected-model');
+      assert.equal(task.variant, 'xhigh');
+      assert.equal(loadRun(f.file).flowState!.nodeRepairs!.amount.used, 1);
+      const path = join(cwd, 'amount.mjs');
+      writeFileSync(path, readFileSync(path, 'utf8').replace('amount = 41', 'amount = 42'));
+      return ok;
+    }
+    return real(task, context, command);
+  } });
+  return { ...f, runner, calls };
+}
+
+test('work recovery diagnoses the first unfamiliar failure or a concrete failure after the normal retry', async () => {
+  await Promise.all((['unknown', 'exhausted', 'retry'] as const).map(async mode => {
+    const f = workRecoveryFixture(mode);
+    await f.runner.start();
+    assert.equal(f.runner.result?.flow3?.passed, true, JSON.stringify(f.runner.result));
+    const workCalls = f.calls.filter(phase => ['work', 'investigate', 'repair'].includes(phase));
+    assert.deepEqual(workCalls, mode === 'unknown' ? ['work', 'investigate', 'repair']
+      : mode === 'exhausted' ? ['work', 'work', 'investigate', 'repair'] : ['work', 'work']);
+    assert.equal(f.run.tasks.amount.attempts, mode === 'unknown' ? 1 : 2);
+    assert.equal(f.run.flowState!.nodeRepairs?.amount?.used ?? 0, mode === 'retry' ? 0 : 1);
+    if (mode !== 'retry') assert.equal(f.run.flowState!.nodeRepairs!.amount.history[0].failedChecks[0].origin, 'work');
+    assert.equal(f.run.flowState!.repairRound, 0);
+    assert.equal(git(f.cwd, ['show', `dag/${f.run.id}:amount.mjs`]).stdout, (fixed + '// Useful implementation already saved\n').trim());
+  }));
+});
+
+test('work recovery preserves failed source and holds for protected edits, scope violations, auth, quota, or a disputed diagnosis', async () => {
+  await Promise.all((['protected', 'unowned', 'auth', 'dispute', 'quota'] as const).map(async mode => {
+    const f = workRecoveryFixture(mode);
+    await f.runner.start();
+    assert.equal(f.runner.result?.flow3?.passed, false, mode);
+    assert.equal(f.run.tasks.amount.status, 'failed', mode);
+    assert.deepEqual(f.calls.filter(phase => ['work', 'investigate', 'repair'].includes(phase)), mode === 'dispute' || mode === 'quota' ? ['work', 'investigate'] : ['work'], mode);
+    assert.equal(f.run.flowState!.nodeRepairs?.amount?.used ?? 0, 0, mode);
+    assert.match(git(f.cwd, ['show', `${f.run.tasks.amount.commit}:amount.mjs`]).stdout, /Useful implementation already saved/, mode);
+  }));
+});
+
+test('work recovery resumes and verifies edits after process death without another worker or recovery dispatch', async () => {
+  const f = fixture();
+  delete f.run.tasks.peer;
+  saveRun(f.run, f.file);
+  const script = `
+    import { DagRunner, shellExecutor } from ${JSON.stringify(new URL('../runner.js', import.meta.url).href)};
+    import { loadRun, saveRun } from ${JSON.stringify(new URL('../store.js', import.meta.url).href)};
+    import { writeFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    const [file, cwd] = process.argv.slice(1), run = loadRun(file), real = shellExecutor(cwd);
+    await new DagRunner(run, { cwd, file, persist: state => saveRun(state, file), executor: async (task, ctx, cmd) => {
+      switch (ctx.env.DAG_PHASE) {
+        case 'work':
+          writeFileSync(join(ctx.cwd, 'amount.mjs'), ${JSON.stringify(broken)});
+          return { exitCode: 1, output: 'Unexpected application worker exit' };
+        case 'investigate':
+          writeFileSync(ctx.reviewOutputFile, JSON.stringify({ action: 'repair', fingerprint: Object.values(run.flowState.investigations)[0].fingerprint,
+            reason: 'Incorrect saved amount', diagnostic: 'Unexpected application worker exit', file: 'amount.mjs', excerpt: 'amount = 41' }));
+          return { exitCode: 0, output: 'diagnosed' };
+        case 'repair':
+          writeFileSync(join(ctx.cwd, 'amount.mjs'), ${JSON.stringify(fixed)});
+          process.exit(73);
+        default: return real(task, ctx, cmd);
+      }
+    } }).start();`;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, f.file, f.cwd], { encoding: 'utf8', windowsHide: true, timeout: 90000 });
+  assert.equal(child.status, 73, child.stderr);
+  f.run = loadRun(f.file);
+  assert.equal(f.run.flowState!.nodeRepairs!.amount.used, 1);
+  assert.equal(f.run.tasks.amount.attempts, 1);
+  const real = shellExecutor(f.cwd), calls: string[] = [];
+  const resumed = new DagRunner(f.run, { cwd: f.cwd, file: f.file, persist: state => saveRun(state, f.file), executor: (task, ctx, cmd) => {
+    calls.push(ctx.env!.DAG_PHASE!);
+    return real(task, ctx, cmd);
+  } });
+  await resumed.start();
+  assert.ok(!calls.some(phase => ['work', 'investigate', 'repair'].includes(phase)));
+  assert.equal(resumed.result?.flow3?.passed, true, JSON.stringify(resumed.result));
+  assert.equal(f.run.flowState!.nodeRepairs!.amount.used, 1);
+  assert.equal(f.run.tasks.amount.attempts, 1);
+});
+
 test('invalid, speculative, protected, transcript-only and source-mutating proposals hold; independent work continues', async () => {
   for (const mode of ['malformed', 'speculative', 'protected', 'transcript', 'mutation', 'hold', 'extra-command', 'wrong-identity', 'provider']) {
     const f = fixture();
