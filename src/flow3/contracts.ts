@@ -62,7 +62,7 @@ export interface RepairIntent {
   status: 'pending' | 'scheduled';
 }
 export interface FlowSettings {
-  /** Read-only last-resort diagnosis with the configured repair harness. Default true. */
+  /** Read-only diagnosis of otherwise unresolved work, verification and review failures. Default true. */
   failureInvestigation?: boolean;
   quotaReservePercent?: number;
   completion?: { mode: 'scoped' | 'whole-product'; required: string[]; optional: string[] };
@@ -137,10 +137,13 @@ export interface RepairDecision {
   category: 'implementation' | 'dependency' | 'environment' | 'policy' | 'unknown' | 'no-progress' | 'analytical' | 'review' | 'acceptance-gap';
   reason: string;
   requires?: string[];
+  /** Exact owned file authorized by a final-review investigation. */
+  file?: string;
   fingerprint: string;
 }
 export interface CheckResult {
   command: string;
+  origin?: 'work' | 'final-review';
   passed: boolean;
   output: string;
   decision?: RepairDecision;

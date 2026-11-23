@@ -40,9 +40,9 @@ export function flowProgress(run: Run, live: boolean) {
   if (f?.productComplete || (f?.completion?.mode === 'scoped' && f.acceptanceStatus === 'passed' && ['pass', 'off'].includes(f.review?.status ?? 'pending')))
     return progress('accepted', f.productComplete ? 'Product acceptance passed.' : 'Scoped acceptance passed.', 'Changes are on the integration branch.', false);
   const tasks = Object.values(run.tasks), active = tasks.filter(t => t.status === 'running');
-  if (f?.review?.status === 'fail' || f?.review?.status === 'error') return progress('review', 'Configured review: ' + f.review.status + '.', f.review.output?.slice(-400) || 'Inspect the review evidence.', true);
   const repairing = active.find(t => t.nodeState?.repairContext);
   if (live && repairing) return progress('repairing', 'Repairing ' + repairing.id + ': ' + repairing.nodeState!.repairContext!.diagnosis.reason, 'The runner verifies the repair before integration.', false, [repairing.id]);
+  if (f?.review?.status === 'fail' || f?.review?.status === 'error') return progress('review', 'Configured review: ' + f.review.status + '.', f.review.output?.slice(-400) || 'Inspect the review evidence.', true);
   if (live && active.length) return progress('working', 'Running: ' + active.map(t => t.id).join(', ') + '.', 'The runner will verify and integrate eligible work.', false, active.map(t => t.id));
   const check = f?.checkpoints.at(-1), waiting = check?.results.filter(r => r.decision?.action === 'defer' && r.decision.requires?.some(id => run.tasks[id]?.status !== 'completed')) ?? [];
   if (waiting.length) {
