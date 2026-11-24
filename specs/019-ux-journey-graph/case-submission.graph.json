@@ -1,0 +1,123 @@
+{
+  "schemaVersion": 1,
+  "sources": [
+    { "id": "PILOT-01", "kind": "requirement", "locator": "specs/019-ux-journey-graph/spec.md#pilot-fixture-requirements" },
+    { "id": "PILOT-02", "kind": "requirement", "locator": "specs/019-ux-journey-graph/spec.md#pilot-fixture-requirements" },
+    { "id": "PILOT-03", "kind": "requirement", "locator": "specs/019-ux-journey-graph/spec.md#pilot-fixture-requirements" }
+  ],
+  "actors": [
+    { "id": "requester", "role": "requester" },
+    { "id": "reviewer", "role": "reviewer" }
+  ],
+  "surfaces": [
+    { "id": "case-form", "name": "New case" },
+    { "id": "submission-status", "name": "Submission status" },
+    { "id": "review-queue", "name": "Reviewer queue" },
+    { "id": "case-detail", "name": "Case detail" }
+  ],
+  "journeys": [
+    {
+      "id": "submit-and-review",
+      "goal": "Submit a case and make the same case available for a reviewer to act on.",
+      "entryState": "draft",
+      "states": [
+        {
+          "id": "draft", "actor": "requester", "surface": "case-form",
+          "intent": { "question": "What do I need to submit?", "emphasis": "The case details and the primary submission action" }
+        },
+        {
+          "id": "submitting", "actor": "requester", "surface": "submission-status",
+          "intent": { "question": "Is the case still being sent?", "emphasis": "Submission in progress" }
+        },
+        {
+          "id": "uncertain", "actor": "requester", "surface": "case-form",
+          "intent": { "question": "Did the case go through, and can I retry safely?", "emphasis": "Unconfirmed status, preserved draft, and a safe retry action" }
+        },
+        {
+          "id": "confirmed", "actor": "requester", "surface": "submission-status",
+          "intent": { "question": "What happened and what happens next?", "emphasis": "Submitted status, case ID, and next step together" }
+        },
+        {
+          "id": "queued", "actor": "reviewer", "surface": "review-queue",
+          "intent": { "question": "Which case is ready for me?", "emphasis": "The matching case and its submitted status" }
+        },
+        {
+          "id": "opened", "actor": "reviewer", "surface": "case-detail",
+          "intent": { "question": "Am I reviewing the right case?", "emphasis": "The case ID and title at the top of the detail view" },
+          "outcome": { "kind": "success", "required": true }
+        }
+      ],
+      "transitions": [
+        {
+          "id": "submit", "from": "draft", "to": "submitting",
+          "trigger": { "kind": "action", "binding": "requester.fill-and-submit" },
+          "assertions": [
+            { "id": "pending-feedback", "kind": "visible", "target": "requester.submitting", "source": "PILOT-01" }
+          ]
+        },
+        {
+          "id": "response-lost", "from": "submitting", "to": "uncertain",
+          "trigger": { "kind": "event", "binding": "requester.response-lost" },
+          "assertions": [
+            { "id": "uncertain-feedback", "kind": "visible", "target": "requester.uncertain-status", "source": "PILOT-03" },
+            { "id": "draft-retained", "kind": "equals", "target": "requester.draft-title", "valueRef": "draftTitle", "source": "PILOT-03" },
+            { "id": "retry-offered", "kind": "visible", "target": "requester.retry-control", "source": "PILOT-03" }
+          ]
+        },
+        {
+          "id": "retry", "from": "uncertain", "to": "submitting",
+          "trigger": { "kind": "action", "binding": "requester.retry" },
+          "assertions": [
+            { "id": "retry-feedback", "kind": "visible", "target": "requester.submitting", "source": "PILOT-03" }
+          ]
+        },
+        {
+          "id": "confirm", "from": "submitting", "to": "confirmed",
+          "trigger": { "kind": "event", "binding": "requester.confirmation-ready" },
+          "captures": { "caseId": "requester.confirmation-case-id" },
+          "assertions": [
+            { "id": "confirmation-id-visible", "kind": "visible", "target": "requester.confirmation-case-id", "source": "PILOT-01" },
+            { "id": "confirmation-submitted", "kind": "equals", "target": "requester.confirmation-status", "value": "Submitted", "source": "PILOT-01" },
+            { "id": "confirmation-next-step", "kind": "equals", "target": "requester.next-step", "value": "A reviewer will check your case.", "source": "PILOT-01" }
+          ]
+        },
+        {
+          "id": "reload-confirmation", "from": "confirmed", "to": "confirmed", "maxVisits": 1,
+          "trigger": { "kind": "action", "binding": "requester.reload-confirmation" },
+          "assertions": [
+            { "id": "persisted-id", "kind": "equals", "target": "requester.confirmation-case-id", "valueRef": "caseId", "source": "PILOT-01" },
+            { "id": "persisted-status", "kind": "equals", "target": "requester.confirmation-status", "value": "Submitted", "source": "PILOT-01" }
+          ]
+        },
+        {
+          "id": "handoff", "from": "confirmed", "to": "queued",
+          "trigger": { "kind": "handoff", "binding": "reviewer.open-queue-and-find-submission", "requires": ["submissionRef", "caseId"] },
+          "assertions": [
+            { "id": "one-matching-case", "kind": "equals", "target": "reviewer.matching-case-count", "value": 1, "source": "PILOT-02" },
+            { "id": "queue-id-matches", "kind": "equals", "target": "reviewer.queue-case-id", "valueRef": "caseId", "source": "PILOT-02" }
+          ]
+        },
+        {
+          "id": "open-case", "from": "queued", "to": "opened",
+          "trigger": { "kind": "action", "binding": "reviewer.open-matching-case" },
+          "assertions": [
+            { "id": "detail-id-matches", "kind": "equals", "target": "reviewer.detail-case-id", "valueRef": "caseId", "source": "PILOT-02" },
+            { "id": "detail-title-matches", "kind": "equals", "target": "reviewer.detail-title", "valueRef": "draftTitle", "source": "PILOT-02" }
+          ]
+        }
+      ],
+      "variants": [
+        {
+          "id": "desktop-happy-path", "priority": "required", "fixture": "case-submission", "faultMode": "none",
+          "profiles": { "requester": "desktop-requester", "reviewer": "desktop-reviewer" },
+          "path": ["submit", "confirm", "reload-confirmation", "handoff", "open-case"]
+        },
+        {
+          "id": "phone-lost-response", "priority": "required", "fixture": "case-submission", "faultMode": "lose-first-response-after-save",
+          "profiles": { "requester": "phone-requester", "reviewer": "desktop-reviewer" },
+          "path": ["submit", "response-lost", "retry", "confirm", "reload-confirmation", "handoff", "open-case"]
+        }
+      ]
+    }
+  ]
+}
