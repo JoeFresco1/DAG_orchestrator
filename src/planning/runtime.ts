@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Run, Task } from '../types.js';
-import { digest, type PlanningFinding, type PlanningCheck } from './contracts.js';
+import { digest, type PlanningFinding } from './contracts.js';
 import { compilePlan, planningDefinition } from './compile.js';
 import { validatePlan, admitPlanningTask } from './validation.js';
 import { validatePlanningReview } from './review.js';
@@ -68,11 +68,6 @@ export function planningAdmitted(run: Run, id: string, active: Iterable<string>,
   };
   return !held(id) && admitPlanningTask(run.planning.manifest, id, active, root);
 }
-export function planningProbes(run: Run, task: Task): PlanningCheck[] {
-  const plan = run.planning?.manifest;
-  const contract = plan?.tasks.find(t => t.id === task.id);
-  return (contract?.inputs ?? []).map(input => input.check ?? plan!.tasks.find(t => (t.provides ?? []).some(p => p.id === input.capability) && (!input.owner || t.id === input.owner))!.provides!.find(p => p.id === input.capability)!.check);
-}
 export function recordPlanningAcceptance(run: Run, task: Task, sourceDigest: string): void {
   const plan = run.planning?.manifest, state = run.planningState;
   if (!plan || !state) return;
@@ -118,7 +113,11 @@ export function validFailureFindings(run: Run, taskId: string, findings: Plannin
   if (!run.planning || !run.tasks[taskId] || !Array.isArray(findings) || !findings.length) return false;
   const allowed = ['acceptance.future', 'acceptance.owner', 'capability.missing', 'capability.ambiguous', 'interface.incompatible',
     'scope.ambiguous', 'scope.oversized', 'scope.acceptance', 'scope.concerns'];
-  try { validatePlanningReview({ version: 1, revision: run.planning.revision, contextDigest: run.planning.revision, reviewer: 'execution-diagnosis', verdict: 'fail', findings }, run.planning.manifest); } catch { return false; }
+  try { validatePlanningReview({ version: 1, revision: run.planning.revision,
+    // contextDigest here is a placeholder that only has to satisfy the shape
+    // check inside validatePlanningReview: this synthesized receipt is a
+    // dry-run, discarded after validation, never persisted as approval.
+    contextDigest: run.planning.revision, reviewer: 'execution-diagnosis', verdict: 'fail', findings }, run.planning.manifest); } catch { return false; }
   if (findings.some(f => !f || !allowed.includes(f.rule) || !f.blocking || !Array.isArray(f.tasks) || !f.tasks.includes(taskId) ||
     !Array.isArray(f.evidence) || !f.evidence.length || f.evidence.some(v => typeof v !== 'string' || !v.trim()) ||
     !Array.isArray(f.references) || !f.references.length || !f.correction?.trim())) return false;

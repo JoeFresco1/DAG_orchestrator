@@ -3,7 +3,7 @@
 import { DagRunner, type RunnerOptions } from '../runner.js';
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   killOrphans,
   loadRun,
@@ -13,6 +13,7 @@ import {
   retryTask,
   renewTaskExecutionBudget,
   restoreRunCheckpoint,
+  runPaths,
   saveRun,
   setSettings,
   skipBlocked,
@@ -101,14 +102,16 @@ export async function runCmd(argv: string[]): Promise<void> {
   if (!extras.controllerManaged && run.settings.executionProfile !== 'lean' && run.settings.executionProfile !== 'flow3') {
     throw new Error('This saved run uses the retired execution policy. Upgrade the stopped run with --profile lean and an explicit --implementation-attempts limit; historical attempts remain counted.');
   }
+  // The controller owns its own lifecycle and deliberately bypasses FlowRunner,
+  // so a flow3-profile run would silently execute lean semantics. Say so.
+  if (extras.controllerManaged && run.settings.executionProfile === 'flow3') {
+    console.error('warning: --reliability-config runs the historical engine, not Flow 3.0, and this run is saved with executionProfile=flow3; set `dag settings --profile lean` on a stopped run if that is intended');
+  }
   Object.assign(run.settings, sharedBudgetFlags(argv));
   const requested = countFlag(argv, 'concurrency', 1) ?? run.settings.concurrency;
   if (requested > MAX_CONCURRENCY) throw new Error(`--concurrency max is ${MAX_CONCURRENCY}`);
   const concurrency = Math.max(1, requested);
   run.settings.concurrency = concurrency;
-  if (concurrency > MAX_CONCURRENCY) {
-    console.log(`concurrency capped at ${MAX_CONCURRENCY}`);
-  }
   const only = argv.includes('--only') ? new Set(parseList(flag(argv, 'only'))) : null;
   if (only !== null) {
     const unknown = [...only].filter((id) => !run.tasks[id]);
@@ -270,8 +273,12 @@ export function recoverCheckpointCmd(argv: string[]): void {
   const file = flag(argv, 'file') ?? 'dag.run.json';
   guard(file, argv);
   const checkpointFile = resolve(flagRequired(argv, 'checkpoint'));
-  const eventsFile = resolve(flag(argv, 'events') ?? join(dirname(file), `${file.split(/[\\/]/).pop()}.d`, 'events.jsonl'));
-  const receiptsDir = resolve(flag(argv, 'receipts') ?? join(dirname(file), `${file.split(/[\\/]/).pop()}.d`, 'integration'));
+  // The sidecar directory mirrors the run file name with the `.json` suffix
+  // dropped (runPaths), so the defaults must come from it — a hand-built
+  // `dag.run.json.d` path would never exist.
+  const sidecar = runPaths(file).dir;
+  const eventsFile = resolve(flag(argv, 'events') ?? join(sidecar, 'events.jsonl'));
+  const receiptsDir = resolve(flag(argv, 'receipts') ?? join(sidecar, 'integration'));
   const journal = JSON.parse(readFileSync(checkpointFile, 'utf8')) as { stage?: string; previousRun?: Run };
   const checkpoint = journal.previousRun;
   if (journal.stage !== 'committed' || !checkpoint?.id || !checkpoint.tasks) {
@@ -320,11 +327,10 @@ export function recoverCheckpointCmd(argv: string[]): void {
       version: 1, firstDispatchAt, deadlineAt: renewedDeadline ?? defaultDeadline,
       limit: renewedLimit ?? checkpoint.settings.implementationAttempts ?? 3, used: attempts, infrastructureRetries: {},
     };
-    if (executionBudget) {
-      if (renewedDeadline) executionBudget.deadlineAt = renewedDeadline;
-      if (renewedLimit !== undefined) executionBudget.limit = renewedLimit;
-      executionBudget.used = Math.max(executionBudget.used, attempts);
-    }
+    // executionBudget is always built above; the renewal flags just overlay it.
+    if (renewedDeadline) executionBudget.deadlineAt = renewedDeadline;
+    if (renewedLimit !== undefined) executionBudget.limit = renewedLimit;
+    executionBudget.used = Math.max(executionBudget.used, attempts);
     const common: Partial<Task> = {
       attempts,
       attemptsInCycle: cycle ? Number(cycle[1]) : checkpoint.tasks[id]?.attemptsInCycle,
@@ -525,6 +531,15 @@ export async function finalReviewCmd(argv: string[]): Promise<void> {
   const file = flag(argv, 'file') ?? 'dag.run.json';
   guard(file, argv);
   const run = loadRun(file);
+  // Flow 3.0 reviews during acceptance. Starting one here with an explicit
+  // task scope would rewrite the run's completion model: completionScope
+  // treats any explicit selection as a new `scoped` target and persists it.
+  if (run.settings.executionProfile === 'flow3') {
+    throw new Error(
+      'Flow 3.0 runs perform final review during acceptance; set `dag settings --final-review run|per-task` on a stopped run and rerun `dag run`. ' +
+      '(Starting a review with an explicit scope would replace this run\'s whole-product completion target.)',
+    );
+  }
   const mode = flag(argv, 'mode') ?? run.settings.finalReview ?? 'off';
   if (mode !== 'per-task' && mode !== 'run') {
     throw new Error('nothing to review: use --mode per-task|run (or dag settings --final-review)');

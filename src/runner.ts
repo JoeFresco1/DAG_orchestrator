@@ -1215,9 +1215,12 @@ export class DagRunner {
     );
 
     // Fail-closed: only an explicit PASS passes. A missing VERDICT line is a
-    // rejection, never silent approval.
+    // rejection, never silent approval — unless the run asked to trust exit
+    // codes, which is the same rule the task-level panel applies to a shell
+    // reviewer (invokeReviewer returns its raw output under that policy).
     const verdictOf = (output: string, exitCode: number | null): { verdict: 'pass' | 'fail'; reason: string } => {
       if (exitCode !== 0) return { verdict: 'fail', reason: `final reviewer exited ${exitCode ?? 'without an exit code'}` };
+      if (this.state.settings.reviewVerdict === 'exit-code') return { verdict: 'pass', reason: 'final reviewer exited 0 (exit-code policy)' };
       const parsed = parseVerdict(stripAnsi(output));
       if (parsed.kind === 'pass') return { verdict: 'pass', reason: parsed.reason };
       return {

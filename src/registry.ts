@@ -109,7 +109,7 @@ export function addProject(target: string, name?: string): ProjectEntry {
   const file = resolveRunFile(target);
   return withRegistryLock(() => {
     const registry = loadRegistry();
-  const existing = registry.projects.find((p) => samePath(p.file, file));
+    const existing = registry.projects.find((p) => samePath(p.file, file));
     if (existing) {
       if (name) existing.name = name;
       saveRegistry(registry);
@@ -129,14 +129,16 @@ export function addProject(target: string, name?: string): ProjectEntry {
 // Accepts the same handles as findProject (id, path or name); returns false
 // when nothing matched so the caller can report it.
 export function removeProject(idOrPath: string): boolean {
-  const registry = loadRegistry();
-  const before = registry.projects.length;
-  registry.projects = registry.projects.filter(
-    (p) => projectId(p.file) !== idOrPath && !samePath(p.file, idOrPath) && p.name !== idOrPath,
-  );
-  if (registry.projects.length === before) return false;
-  saveRegistry(registry);
-  return true;
+  return withRegistryLock(() => {
+    const registry = loadRegistry();
+    const before = registry.projects.length;
+    registry.projects = registry.projects.filter(
+      (p) => projectId(p.file) !== idOrPath && !samePath(p.file, idOrPath) && p.name !== idOrPath,
+    );
+    if (registry.projects.length === before) return false;
+    saveRegistry(registry);
+    return true;
+  });
 }
 
 // Resolve any user-supplied handle (project id, path, or display name) to an
@@ -153,19 +155,23 @@ export function findProject(idOrPath: string): ProjectEntry | null {
 
 // Remember the chosen port so the next launch reuses the same bookmarked URL.
 export function setProjectPort(file: string, port: number): ProjectEntry | null {
-  const registry = loadRegistry();
-  const entry = registry.projects.find((p) => samePath(p.file, file));
-  if (!entry) return null;
-  entry.port = port;
-  saveRegistry(registry);
-  return entry;
+  return withRegistryLock(() => {
+    const registry = loadRegistry();
+    const entry = registry.projects.find((p) => samePath(p.file, file));
+    if (!entry) return null;
+    entry.port = port;
+    saveRegistry(registry);
+    return entry;
+  });
 }
 
 // Highest port already claimed by another project, so new launches don't collide.
 export function claimedPorts(exceptFile?: string): Set<number> {
   const out = new Set<number>();
   for (const p of loadRegistry().projects) {
-    if (exceptFile && p.file === resolve(exceptFile)) continue;
+    // samePath, not string equality: "C:/x/run.json" and "C:\x\run.json" are
+    // one project, otherwise a launch treats its own port as someone else's.
+    if (exceptFile && samePath(p.file, exceptFile)) continue;
     if (p.port) out.add(p.port);
   }
   return out;

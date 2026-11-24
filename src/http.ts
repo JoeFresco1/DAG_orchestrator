@@ -9,9 +9,13 @@ export const sleepMs = (ms: number): Promise<void> => new Promise((r) => setTime
 export function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolveBody, reject) => {
     let data = '';
+    let bytes = 0;
     req.on('data', (c: Buffer) => {
       data += c;
-      if (data.length > MAX_BODY_BYTES) {
+      // Count bytes (Buffer.length), not JS string length: a 1MB cap measured
+      // in UTF-16 code units lets multi-byte bodies through it.
+      bytes += c.length;
+      if (bytes > MAX_BODY_BYTES) {
         reject(new Error('request body too large'));
         req.destroy();
       }

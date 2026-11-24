@@ -140,10 +140,13 @@ Each node runs **work, then verify, then land**. A concrete implementation failu
 can use one retry with its actual diagnostic, saved edits and worker session.
 Setup, quota, authentication, timeout, missing-input and unknown failures are held
 for diagnosis instead of invoking another coding attempt. There are at most two
-implementation attempts. `planCmd`, agent reviewers, shared task deadlines,
-planning holds and per-node contract guards do not run in this profile. Incompatible
-external guard hooks are rejected with instructions to move them into verify or
-checkpoints, rather than silently ignored.
+implementation attempts, or one per harness-chain candidate when a chain is longer
+so every candidate keeps its turn; settings this profile does not apply are
+reported as notes when a run starts. `planCmd`, agent reviewers, shared task
+deadlines, planning holds and per-node contract guards do not run in this profile:
+the execution policy records `planCmd` and reviewer commands as null and the runner
+never executes them. Move incompatible external guard behavior into `verify` or
+a checkpoint.
 
 Worker prompts assign wave and final acceptance execution to the runner. Workers
 implement the behavior, tests and evidence files and report unrun checks as pending.

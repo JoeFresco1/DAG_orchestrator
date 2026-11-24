@@ -3,9 +3,12 @@
 import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
-const here = dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+// URL.pathname is percent-encoded: a checkout under "Jane Doe" would resolve
+// to a literal "Jane%20Doe" directory. fileURLToPath decodes it.
+const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, '..');
 const target = join(root, 'viewer', 'vendor', 'vis-network.min.js');
 

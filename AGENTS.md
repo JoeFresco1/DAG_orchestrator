@@ -19,8 +19,9 @@ See `docs/flow3.md` and the current architecture in `docs/dag-flow3.0.md`.
 - Configure build/typecheck in `waveChecks` and integration/tests/spec commands
   in `finalChecks`, or use detected npm scripts. Missing checkpoint configuration
   is reported at validation time after work, never as successful acceptance.
-- No per-node planning, semantic review, frozen-source revalidation or shared
-  setup/coding deadline. One bounded advisory review runs alongside dispatch when
+- No per-node planning or semantic review gate and no shared setup/coding
+  deadline. Frozen acceptance identity revalidation still runs at each
+  checkpoint. One bounded advisory review runs alongside dispatch when
   an agent command is available; it cannot gate a worker.
 - Pool slots keep warm dependencies. Straight chains reuse their worktree and
   Codex/OpenCode/Claude conversation. File overlap serializes units.

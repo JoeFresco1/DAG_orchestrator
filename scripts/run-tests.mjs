@@ -20,4 +20,23 @@ if (missing.length > 0) {
 if (compiled.length === 0) throw new Error('No source tests found');
 const result = spawnSync(process.execPath, ['--test', ...compiled], { stdio: 'inherit', windowsHide: true });
 if (result.error) console.error(result.error.message);
-process.exitCode = result.status ?? 1;
+
+// The reliability controller and the diagnostics subsystem are shipped as
+// plain-ESM sources under scripts/ (they have no TypeScript counterpart), so
+// src/*.test.ts can never cover them. Enumerate their own suites too; they are
+// dynamically imported by shipped CLI commands (`dag reliable`, `dag diagnose`).
+function scriptTests(directory, suffix) {
+  return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+    const path = join(directory, entry.name);
+    return entry.isDirectory() ? scriptTests(path, suffix) : entry.name.endsWith(suffix) ? [path] : [];
+  });
+}
+const suites = scriptTests('scripts', '.test.mjs').sort();
+if (suites.length === 0) throw new Error('No script-level tests found');
+// Second process so these heavy, process-spawning suites never interleave with
+// the compiled suite (they manage locks, ports and process trees of their own).
+const second = spawnSync(process.execPath, ['--test', ...suites], { stdio: 'inherit', windowsHide: true });
+if (second.error) console.error(second.error.message);
+const code = (run) => (run.status === null ? (run.error ? 1 : 0) : run.status);
+const firstCode = code(result), secondCode = code(second);
+process.exitCode = firstCode === 0 ? secondCode : firstCode;

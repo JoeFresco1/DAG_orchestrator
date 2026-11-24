@@ -4,7 +4,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { appendFileSync, closeSync, mkdirSync, openSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { cliPath } from './launcher.js';
+import { cliEntryArgs } from './launcher.js';
 import { resolveRunFile } from './registry.js';
 import { atomicWriteJson, readJsonFileWithBackup } from './store.js';
 
@@ -333,7 +333,7 @@ export async function runScheduler(opts: SchedulerOptions = {}): Promise<number>
       continue;
     }
 
-    const argv = [cliPath(), 'run', '--file', next.file, ...jobArgsToArgv(next.args)];
+    const argv = [...cliEntryArgs(), 'run', '--file', next.file, ...jobArgsToArgv(next.args)];
     log(`job ${next.id} (${next.name}) starting: ${next.file}`);
     const jobLog = join(homedir(), '.lightweight-dag', 'logs', `${next.id}.log`);
     mkdirSync(dirname(jobLog), { recursive: true });

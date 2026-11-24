@@ -54,7 +54,10 @@ import { validateBrief } from '../flow3/graph.js';
 function nodeFlags(argv: string[], previous?: Parameters<typeof addTask>[1]['node']): Parameters<typeof addTask>[1]['node'] {
   const fields = ['goal', 'touches', 'creates', 'relies-on', 'verify'];
   if (!fields.some(name => argv.includes(`--${name}`))) return undefined;
+  // Spread the previous brief first: an edit to one field must not drop the
+  // fields the CLI does not name (local_check, verify_requires, repair_of).
   const node = {
+    ...(previous ?? {}),
     goal: flag(argv, 'goal') ?? previous?.goal ?? flag(argv, 'spec') ?? flag(argv, 'title') ?? '',
     touches: argv.includes('--touches') ? parseList(flag(argv, 'touches')) : previous?.touches ?? [],
     creates: argv.includes('--creates') ? parseList(flag(argv, 'creates')) : previous?.creates ?? [],
@@ -116,14 +119,29 @@ export function editCmd(argv: string[]): void {
   const id = flag(argv, 'id');
   if (!id) throw new Error('--id is required');
   const patch: Parameters<typeof editTask>[2] = {};
-  const node = nodeFlags(argv, run.tasks[id]?.node);
+  const previous = run.tasks[id];
+  const node = nodeFlags(argv, previous?.node);
   if (node) patch.node = node;
   const title = flag(argv, 'title');
   const spec = flag(argv, 'spec');
+  const goal = flag(argv, 'goal');
   const cmdV = cmdFlag(argv);
   const status = flag(argv, 'status') as TaskStatus | undefined;
   if (title !== undefined) patch.title = title;
   if (spec !== undefined) patch.spec = spec;
+  // Flow 3.0 worker prompts read node.goal, while `dag show` and the
+  // definition file carry spec/title: they are three copies of one brief, so
+  // editing one keeps the others in step unless the same command sets both.
+  if (previous) {
+    if (goal !== undefined && spec === undefined) {
+      patch.spec = goal;
+      if (title === undefined && previous.title === previous.node?.goal) patch.title = goal;
+    }
+    if (spec !== undefined && goal === undefined && previous.node) {
+      patch.node = { ...(patch.node ?? previous.node), goal: spec };
+      if (title === undefined && previous.title === previous.spec) patch.title = spec;
+    }
+  }
   if (cmdV !== undefined) patch.cmd = cmdV;
   if (status !== undefined) {
     if (!TASK_STATUSES.includes(status)) {
@@ -372,6 +390,8 @@ export function heartbeatCmd(argv: string[]): void {
 export function logCmd(argv: string[]): void {
   const file = flag(argv, 'file') ?? 'dag.run.json';
   const n = shortN(argv) ?? countFlag(argv, 'lines', 0) ?? 40;
+  // `-n 0` must not fall through to "unlimited" (slice(-0) is slice(0)).
+  if (!Number.isFinite(n) || n < 1) throw new Error(`-n/--lines must be at least 1 (got ${n})`);
   const events = readEventLog(file, n);
   emit(argv, events, () =>
     events

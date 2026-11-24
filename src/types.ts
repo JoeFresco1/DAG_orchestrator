@@ -498,7 +498,6 @@ export const DYNAMIC_FIELDS = [
 ] as const;
 
 // Cap on stored plan text; plans are prompts, not deliverables.
-// Cap on stored plan text; plans are prompts, not deliverables.
 export const PLAN_LIMIT = 20000;
 
 export type DagConvergence = 'empty' | 'all-done' | 'active';

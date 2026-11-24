@@ -1,11 +1,12 @@
 # Running the software factory
 
-The factory controller turns a structured goal into ordinary DAG tasks. The
-existing `DagRunner` remains responsible for dependency scheduling, command
-execution, review verdicts, worktree isolation, retries, and interrupted-task
-recovery. Factory graphs and checkpoints live beside the run file under
-`<run>.d/factory/`; `Run.storageVersion` and the public task CLI format stay at
-version 2.
+The factory controller turns a structured goal into ordinary DAG tasks and also
+derives the surrounding review evidence, certification, baseline promotion and
+exit policy. The existing `DagRunner` remains responsible for dependency
+scheduling, command execution, review verdicts, worktree isolation, retries, and
+interrupted-task recovery. Factory graphs and checkpoints live beside the run
+file under `<run>.d/factory/`; `Run.storageVersion` and the public task CLI
+format stay at version 2.
 
 ## Goal file
 
@@ -161,10 +162,11 @@ Build and review modes derive `confidenceFrontier`, `budget`, `criticalFlows`,
 defect rechecks, recertification, and task attempts. Review coverage is
 risk-weighted using the code graph and saved in `risk-coverage-v1.json`.
 The default convergence policy requires full inspected-file coverage and a
-quiet review window. A custom `convergencePolicy` can set stricter thresholds;
-for example, `minimumRequestsForYield: 1000` needs 1,000 actual requests in
-the window and will keep a short run waiting. `--assessment` remains an
-explicit override for measurements made outside the controller.
+review window of one meaningful unit (`minimumMeaningfulReviewUnits` is 1, the
+single most recent meaningful unit). A custom `convergencePolicy` can set
+stricter thresholds; for example, `minimumRequestsForYield: 1000` needs 1,000
+actual requests in the window and will keep a short run waiting. `--assessment`
+remains an explicit override for measurements made outside the controller.
 
 The requirement, code, execution, and defect graphs are persisted as separate
 versioned artifacts with trace links between them. Tasks appear in normal DAG

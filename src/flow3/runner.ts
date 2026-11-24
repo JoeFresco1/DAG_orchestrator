@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlin
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { addTask, acquireLock, attemptLogPath, atomicWriteJson, heartbeatPath, lockHeldBy, logEvent, recoverInterrupted, runPaths } from '../store.js';
+import { addTask, acquireLock, attemptLogPath, atomicWriteJson, heartbeatPath, lockHeldBy, logEvent, recoverInterrupted, runPaths, skipBlocked, skipGated } from '../store.js';
 import { commitAll, createTaskWorktree, ensureIntegrationWorktree, git, isGitRepo, removeWorktree, snapshotCommit, snapshotExcludes } from '../git-worktree.js';
 import { depsMet, describeDeps, gateBlocks, transitiveDepSet } from '../graph.js';
 import { planAttempt } from '../harness-chain.js';
@@ -118,6 +118,18 @@ export class FlowRunner {
     const run = { ...this.state, tasks: {}, events: [], eventSeq: 0 };
     return addTask(run, { title: name, spec, cmd: null });
   }
+  /** Settings this profile does not apply, reported once instead of silently dropped. */
+  private configNotes(): string[] {
+    const s = this.state.settings;
+    const asked = Math.max(s.maxAttempts ?? 1, ...Object.values(this.state.tasks).map(task => task.maxAttempts ?? 1));
+    const notes: string[] = [];
+    if (asked > 2) notes.push(`Flow 3.0 caps implementation attempts at 2 (you asked for ${asked}); a harness chain still gets one attempt per candidate`);
+    if (s.failOnNonZeroExit === false) notes.push('failOnNonZeroExit=false applies to the work phase only: verify, checkpoints and reviews still fail on a non-zero exit');
+    if (s.reviewVerdict !== 'marker') notes.push(`reviewVerdict=${s.reviewVerdict} is not used: Flow 3.0 final review parses a VERDICT marker line`);
+    if (s.finalReviewRounds > 0) notes.push(`finalReviewRounds=${s.finalReviewRounds} is not used: Flow 3.0 allows one bounded final-review recovery per run`);
+    if (s.mergeRounds > 1) notes.push(`mergeRounds=${s.mergeRounds} is not used: a merge conflict is resolved once, marker-only`);
+    return notes;
+  }
   private async run(): Promise<void> {
     const file = this.opts.file ? resolve(this.opts.file) : undefined;
     let release: (() => void) | undefined;
@@ -154,6 +166,8 @@ export class FlowRunner {
       this.resumeRepairIntents();
       const graph = checkGraph(this.state);
       for (const warning of graph.warnings) this.event('note', null, warning);
+      // Settings this profile does not apply are reported instead of dropped.
+      for (const note of this.configNotes()) this.event('note', null, note);
       if (!graph.valid) throw Error(`Graph check failed: ${graph.errors.join('; ')}`);
       for (const edge of graph.addedEdges) this.event('edit', edge.consumer, `Added producer dependency ${edge.producer}`);
       // Admission can add edges after completionScope was calculated.
@@ -381,6 +395,16 @@ export class FlowRunner {
     return false;
   }
   private async schedule(): Promise<void> {
+    // Explicit convergence policies: under `skip`, blocked or gated nodes are
+    // marked skipped instead of holding the queue (block is the default).
+    const policy = this.state.settings;
+    if (policy.onDepFailure === 'skip' || policy.onGateBlocked === 'skip') {
+      const skipped = [
+        ...(policy.onDepFailure === 'skip' ? skipBlocked(this.state, 'dependency failed', this.scope) : []),
+        ...(policy.onGateBlocked === 'skip' ? skipGated(this.state, this.scope) : []),
+      ];
+      if (skipped.length) this.save();
+    }
     // Known acceptance producers need no deliberately failing final checkpoint.
     const checks = new Set(this.commands('final'));
     this.reopenProducers([...checks].flatMap(command => this.checkPrerequisites(command)));
@@ -498,7 +522,11 @@ export class FlowRunner {
 
   private async node(task: Task, worker: Worker, early?: WaveOverlap): Promise<boolean> {
     this.active.add(task.id);
-    const attemptLimit = Math.min(2, Math.max(1, task.maxAttempts));
+    // Two implementation attempts by default; one attempt per harness-chain
+    // candidate stays reachable (the documented chain contract), so a
+    // three-candidate chain is not silently cut off at two.
+    const chain = task.harnessChain ?? this.state.settings.harnessChain;
+    const attemptLimit = Math.max(chain?.length ?? 0, Math.min(2, Math.max(1, task.maxAttempts)));
     try {
       const saved = task.nodeState?.candidate;
       const priorRepair = task.nodeState?.repairContext;
@@ -1025,6 +1053,7 @@ export class FlowRunner {
     const checkedSource = phase === 'verify' ? { head: git(cwd, ['rev-parse', 'HEAD']).stdout, files: snapshotDigest(cwd) } : undefined;
     const launchTime = Date.now(); let lastOutput = launchTime, finished = false, settled = false;
     let kill: (() => void) | undefined, rejectPhase: (error: Error) => void = () => {};
+    let warnedSilence = false;
     let killed = false;
     const killOnce = () => { if (!killed && kill) { killed = true; try { kill(); } catch { /* already exited */ } } };
     const requestedTimeout = phase === 'work' ? this.opts.timeoutFor?.(observed) ?? observed.timeoutMs ?? this.opts.timeoutMs ?? this.settings.phaseTimeouts?.work ?? this.state.settings.timeoutMs
@@ -1042,9 +1071,21 @@ export class FlowRunner {
       if (this.opts.file && this.state.tasks[observed.id] && existsSync(heartbeatPath(this.opts.file, observed.id))) {
         try { const time = Date.parse(readFileSync(heartbeatPath(this.opts.file, observed.id), 'utf8').trim()); if (time > lastOutput && time <= Date.now()) lastOutput = time; } catch { /* malformed heartbeat is not liveness */ }
       }
-      if (Date.now() - lastOutput >= idle) abort(failure(`${phase} stalled for ${idle}ms`, 'stalled'));
+      if (Date.now() - lastOutput < idle) { warnedSilence = false; return; }
+      // `warn` records one stall event per quiet stretch and lets the hard
+      // phase timeout bound the phase; `kill` aborts immediately.
+      if (this.state.settings.silenceAction === 'warn') {
+        if (!warnedSilence) {
+          warnedSilence = true;
+          this.event('task-stall-warning', observed.id, `${phase} silent for ${idle}ms; waiting for output or the phase timeout`);
+        }
+        return;
+      }
+      abort(failure(`${phase} stalled for ${idle}ms`, 'stalled'));
     }, Math.max(5, Math.min(1000, idle / 3)));
     const context: ExecContext = {
+      // 'lean' here is the codex sandbox policy (workspaces are worktrees
+      // under Flow 3.0 too, exactly as under lean) — not the execution profile.
       ...tokens, cwd, executionProfile: 'lean', readOnly: ['advisory', 'review', 'investigate'].includes(phase), session: phase === 'work' ? worker?.session : undefined,
       env: { DAG_FILE: this.opts.file ? resolve(this.opts.file) : undefined, DAG_RUN: this.state.id, DAG_TASK: observed.id, DAG_PHASE: phase },
       deps: describeDeps(this.state, observed),
@@ -1071,7 +1112,7 @@ export class FlowRunner {
       if (checkedSource && (checkedSource.head !== git(cwd, ['rev-parse', 'HEAD']).stdout || checkedSource.files !== snapshotDigest(cwd))) throw failure('Frozen source changed during verification');
       if (outcome.exitCode !== 0 && (phase === 'work' || phase === 'repair') && quotaSignal(outcome.output))
         throw Object.assign(failure('Harness reported quota exhaustion', 'interrupted'), { quotaProvider: this.provider(observed, command), remainingMs: Math.max(0, timeout - (Date.now() - started)) });
-      if (outcome.exitCode !== 0) throw failure(`${phase} exit ${outcome.exitCode}: ${tail(outcome.output)}`);
+      if (outcome.exitCode !== 0 && !(phase === 'work' && this.state.settings.failOnNonZeroExit === false)) throw failure(`${phase} exit ${outcome.exitCode}: ${tail(outcome.output)}`);
       if (['verify', 'checkpoint', 'integration'].includes(phase)) {
         const packageFile = join(cwd, 'package.json');
         const scripts = existsSync(packageFile) ? JSON.parse(readFileSync(packageFile, 'utf8')).scripts ?? {} : {};
