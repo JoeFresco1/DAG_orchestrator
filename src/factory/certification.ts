@@ -17,6 +17,8 @@ export interface DeterministicCheck {
   id: string;
   status: CertificationCheckStatus;
   evidence: CertificationEvidence[];
+  /** Requirements this check evidences; used to certify a critical flow by linkage, not by name matching. */
+  requirementIds?: string[];
 }
 
 export interface ReviewEvidence {

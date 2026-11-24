@@ -12,10 +12,13 @@ unchanged packets using their existing evidence comparison; this adds no second
 review cache or planning authority.
 
 New canonical tasks get one task-review pass with **no automatic implementation
-redo**. Existing persisted review policies are preserved. Executable local checks
-and final requirement verification remain mandatory. A project may explicitly
-authorize a bounded integration repair pass for cross-component defects; this
-does not silently grant new attempts or authorize accepting unfinished local work.
+redo**. Existing persisted review policies are preserved. Admission-time
+validation is enforced by `dag plan validate` and `dag plan compile`; during
+execution a planning refusal or a deferred local check is reported as a note
+while the runtime stays fail-open on this legacy/lean path. Final requirement
+verification remains mandatory. A project may explicitly authorize a bounded
+integration repair pass for cross-component defects; this does not silently grant
+new attempts or authorize accepting unfinished local work.
 
 Native `codex exec` prompts use stdin rather than an oversized command line,
 including planning, task reviews and final reviews. Model, reasoning, schema and
@@ -59,10 +62,13 @@ ordinary option values are not automatically treated as files. Arbitrary shell
 code cannot be exhaustively traced. Legacy tasks without ownership metadata keep
 their existing behavior.
 
-Contract-managed execution validates again before launching workers. Failed
-plan/work/review phases naming an exact registered future file trigger a planning
-hold on the first occurrence, preserving remaining retries and preventing fallback
-or repair. Unknown packages and ordinary implementation failures retain their
+Admission-time validation is enforced by `dag plan validate` and
+`dag plan compile`, not by a second pass before launching workers. During
+execution a planning refusal is reported as a note and the runtime stays
+fail-open on this legacy/lean path: a failed plan/work/review phase naming an
+exact registered future file is recorded as a deferred finding instead of a
+planning hold, so it neither consumes retries nor blocks fallback or repair.
+Unknown packages and ordinary implementation failures retain their
 existing behavior. Unsupported semantic claims do not earn this classification.
 
 Risk-based semantic review uses one bounded reviewer through the existing runner
@@ -110,7 +116,7 @@ Every field must be a positive integer; a malformed budget fails closed. The ind
 
 Record discoveries without adding tasks during execution. `dag followups add --file F --input findings.json --task TASK --stage review` accepts a proposal or array of proposals. Each proposal has `id`, `message`, `evidence` and `references`; optional fields are `requirements`, `suggestedOwner`, `acceptance` and `blocking`. References identify existing task, criterion, requirement or file evidence. Repeated findings retain their occurrence history instead of creating duplicate work. Inspect them with `dag followups list --file F --json`.
 
-Workers can emit one `DAG_FOLLOW_UPS: <JSON array>` line. Grounded structured reviewer findings are captured automatically as well. A worker finding marked `blocking: true` fails the current task; malformed discovery packets also fail closed. Optional discoveries leave all checks and review gates in effect. Evidence references are observations, not proof of correctness: known requirement and owner IDs are validated, and triage must assess the cited evidence. Candidate owners are suggested from existing tasks, capabilities, criteria and declared files; they are not automatically assigned.
+Workers can emit one `DAG_FOLLOW_UPS: <JSON array>` line. Grounded structured reviewer findings are captured automatically as well. A worker finding marked `blocking: true` is recorded as a follow-up instead of failing the current task; malformed discovery packets are skipped with a note. Optional discoveries leave all checks and review gates in effect. Evidence references are observations, not proof of correctness: known requirement and owner IDs are validated, and triage must assess the cited evidence. Candidate owners are suggested from existing tasks, capabilities, criteria and declared files; they are not automatically assigned.
 
 The run sidecar's `followups.json` stores proposals, occurrences and decision history under its own write lock. Deduplication uses the finding ID with its sorted references and requirements; repeated delivery of the same packet and origin is idempotent. Distinct IDs or changed references remain separate until the coordinator links duplicates, preserving their evidence.
 

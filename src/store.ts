@@ -176,6 +176,28 @@ export function atomicWriteJson(path: string, value: unknown): void {
   atomicWrite(path, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+// In-process re-entrancy: the pid check below treats "held by this pid" as a
+// successful acquire, which is right for nested holders (the server's run
+// start plus a viewer mutation) but wrong if each release deletes the file —
+// the last finisher would unlock a run that is still active. Depth counting
+// keeps ownership shared and only removes the lock once every holder in this
+// process has released it.
+const lockDepth = new Map<string, number>();
+/** Record one in-process holder. */
+function recordHold(path: string): void {
+  lockDepth.set(path, (lockDepth.get(path) ?? 0) + 1);
+}
+/** Drop one holder; returns true only for the last in-process holder. */
+function releaseHold(path: string): boolean {
+  const depth = lockDepth.get(path) ?? 0;
+  if (depth > 1) {
+    lockDepth.set(path, depth - 1);
+    return false;
+  }
+  lockDepth.delete(path);
+  return true;
+}
+
 // The registry and the schedule are global files touched by every CLI
 // invocation: unsynchronized read-modify-write loses updates even though each
 // write is atomic. Same primitive as the run lock, on an arbitrary path.
@@ -229,7 +251,11 @@ export function acquirePathLock(lockPath: string, note: string, force = false): 
     rmSync(lockPath, { force: true });
   }
   if (!held) throw new Error(`could not acquire ${lockPath} (contended)`);
+  recordHold(lockPath);
   return () => {
+    // Only the last in-process holder removes the file; an outer holder is
+    // still using it (see lockDepth).
+    if (!releaseHold(lockPath)) return;
     const cur = read();
     if (cur?.pid === process.pid) rmSync(lockPath, { force: true });
   };
@@ -338,10 +364,12 @@ export function readEventTail(file: string, maxBytes = 256 * 1024): DagEvent[] {
 }
 
 // Read the most recent `limit` events; reads a generous tail rather than the
-// whole log so listing history stays cheap as the file grows.
+// whole log so listing history stays cheap as the file grows. `limit <= 0`
+// means "the whole retained tail" (`dag diagnose` feeds it as evidence) — it
+// must not be written as `slice(-limit)`, where -0 would mean slice(0).
 export function readEventLog(file: string, limit: number): DagEvent[] {
   const events = readEventTail(file, 8 * 1024 * 1024);
-  return events.slice(-limit);
+  return limit > 0 ? events.slice(-limit) : events;
 }
 
 // ---------------------------------------------------------------------------
@@ -478,7 +506,11 @@ export function acquireLock(file: string, note: string, force = false): () => vo
     // this return value as ownership.
     throw new Error(`could not acquire the run lock at ${paths.lock} (contended)`);
   }
+  recordHold(paths.lock);
   return () => {
+    // Only the last in-process holder deletes the file: the outer holder
+    // (a runner being started, or a viewer mutation) is still using it.
+    if (!releaseHold(paths.lock)) return;
     const cur = readLock(file);
     if (cur?.pid === process.pid) rmSync(paths.lock, { force: true });
   };
@@ -1380,16 +1412,6 @@ function assertPlanningPatch(run: Run, patch: object): void {
     .some(key => Object.prototype.hasOwnProperty.call(patch, key))) {
     throw new Error('Compiled planning definitions are authoritative; use stopped dag plan amend');
   }
-}
-
-// Point many tasks at the same harness at once: `--all`, `--only a,b`, or a
-// title/id regex. Skips tasks that are currently running.
-export function setTaskCommand(
-  run: Run,
-  cmd: string | null,
-  selector: { all?: boolean; only?: string[]; match?: string },
-): string[] {
-  return setTasks(run, { cmd }, selector);
 }
 
 /** Shallow-merge a settings patch over the run's current settings. */

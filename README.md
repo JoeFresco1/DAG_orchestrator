@@ -27,7 +27,9 @@ Compile a version 3 node plan with `dag plan compile --plan flow.json`, then
 `dag run`. Nodes declare `id`, `goal`, `depends_on`, `touches`, `creates`,
 `relies_on`, and `verify`. Work commands can come from the plan, each node, or
 a configured harness chain. Straight chains share a worktree and conversation
-where the harness supports sessions. There is no per-node planning or LLM review.
+where the harness supports sessions. There is no per-node planning or per-node
+review; one non-gating advisory review runs alongside dispatch and final review
+is opt-in (`finalReview`).
 
 Existing saved execution profiles remain readable and retain their behavior.
 Use `dag settings --profile flow3 --flow-config flow-settings.json` to upgrade a

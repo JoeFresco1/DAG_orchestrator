@@ -111,6 +111,17 @@ export function cliPath(): string {
   return join(dirname(here), `cli${ext}`);
 }
 
+/**
+ * Leading argv for a spawned DAG process: the CLI entry point, preceded by the
+ * parent's loader flags when the entry is TypeScript. Plain `node` cannot load
+ * `cli.ts`, so a source checkout (started through tsx) must forward those flags
+ * or the detached child dies instantly; a packaged `dist/cli.js` entry needs none.
+ */
+export function cliEntryArgs(): string[] {
+  const entry = cliPath();
+  return entry.endsWith('.ts') ? [...process.execArgv, entry] : [entry];
+}
+
 /** Flags forwarded to the spawned server process. */
 export interface LaunchOptions {
   open?: boolean;
@@ -149,7 +160,7 @@ export async function launchProject(entry: ProjectEntry, opts: LaunchOptions = {
   const logFile = join(logDir, `server-${projectId(entry.file)}.log`);
   const fd = openSync(logFile, 'a');
 
-  const args = [cliPath(), 'serve', '--file', entry.file, '--port', String(port)];
+  const args = [...cliEntryArgs(), 'serve', '--file', entry.file, '--port', String(port)];
   if (opts.autoResume) args.push('--auto-resume');
   if (opts.killOrphans) args.push('--kill-orphans');
   if (opts.extraArgs) args.push(...opts.extraArgs);

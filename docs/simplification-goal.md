@@ -133,19 +133,30 @@ the same verdict format as every other review.
 
 ## Definition of done
 
-- [ ] Gate/route inventory covering all six recovery routes, all review layers,
-      all fingerprints, and every branch of the attempt pipeline.
-- [ ] Before/after counts: recovery routes (6 → 2), independent budgets
+- [x] Gate/route inventory covering all six recovery routes, all review layers,
+      all fingerprints, and every branch of the attempt pipeline —
+      see [recovery-route-inventory.md](recovery-route-inventory.md).
+- [ ] ~~Before/after counts: recovery routes (6 → 2), independent budgets
       (4 → 1 + repair), verdict formats (→ 1), fingerprints (3 → 1),
-      post-attempt branches (→ 1 validator), config knobs on `RunSettings`.
+      post-attempt branches (→ 1 validator), config knobs on `RunSettings`.~~
+      **Superseded (2026-11-23):** lean is retained as a load-bearing engine
+      (factory, reliability controller, historical runs), so cross-engine
+      numeric targets do not apply. Remaining simplification is per-engine and
+      evidence-first.
 - [ ] Each removal either has evidence or a structural distinct-class
       argument, approved before implementation; one commit per change.
 - [ ] Full test suite passes; every defect class in the regression corpus is
       still caught (seeded-defect tests added where a removed gate was the
       only catcher).
-- [ ] `DAG logical flow` rewritten to match: ~4 diagrams, zero
-      disclaimers-explaining-overlap, updated code anchors.
-- [ ] Residual-risk note for anything kept without data.
+- [ ] ~~`DAG logical flow` rewritten to match: ~4 diagrams, zero
+      disclaimers-explaining-overlap, updated code anchors.~~
+      **Superseded (2026-11-23):** with lean retained, the mechanisms the
+      disclaimers separate are genuinely distinct engines, so the separation
+      notes are documentation, not overlap debt. The drift corrections of
+      2026-11-23 (accurate code anchors, admission-time-only gates marked,
+      fail-open planning behavior stated) stand as the finished form.
+- [ ] Residual-risk note for anything kept without data — the inventory's §6
+      decisions section is that note.
 
 ## Non-goals
 
@@ -156,3 +167,38 @@ the same verdict format as every other review.
   consolidation targets the *failure routing and budgets* inside it, not its
   architecture. (Explicitly: merging budgets is in scope; re-architecting
   `runTasks` scheduling is not.)
+
+## Status (2026-11-23, architecture audit pass)
+
+Correctness pass over the audit findings; the structural work below is still
+open. Full suite green (604 + 68 tests).
+
+- [x] Config knobs that Flow 3.0 accepted and ignored: harness-chain length now
+      reaches every candidate; `silenceAction: warn`, `onDepFailure/onGateBlocked:
+      skip`, `failOnNonZeroExit: false` (work phase) are honored; everything
+      else this profile does not apply is reported as a run-start note.
+- [x] One data-loss race closed (HTTP archive ignored foreign locks) plus the
+      re-entrant lock release, stale runtime-cache id check, and
+      `recover-checkpoint` sidecar defaults.
+- [x] `dag edit` no longer drops `local_check`/`verify_requires`/`repair_of`, and
+      `--spec`/`--goal`/`--title` stay in step.
+- [x] CI now runs the `scripts/**` suites (reliability + diagnostics were never
+      in the test command).
+- [x] Factory: risk weights use the real 0..100 scale (they were clamped to 1);
+      critical flows certify by `requirementIds` linkage; unsatisfiable default
+      convergence fails with the remedy instead of an unactionable pause.
+- [x] Doc drift corrected in `AGENTS.md`, `README.md`, `docs/flow3.md`,
+      `docs/planning-contract.md`, `docs/diagrams/dag-logical-flow.md`,
+      `docs/software-factory.md`.
+- [x] Gate/route inventory completed and decisions recorded — see
+      [recovery-route-inventory.md](recovery-route-inventory.md). The
+      high-risk consolidations (budget merge, verdict merge, one validator,
+      controller fold-in) are declined with reasons.
+- [x] Lean's fate decided (2026-11-23): **keep**. It is the execution engine
+      for the software factory, the reliability controller and every saved
+      historical run (evidence in the inventory §7). The cross-engine
+      simplification targets that assumed its retirement are closed as
+      declined-by-decision; per-engine, evidence-first work remains the only
+      accepted shape. `confidence`, `information-gain`, `disputes`,
+      `negative-evidence` and `existing-run-reviewer` remain unwired by design —
+      `specs/008-verified-knowledge-reuse` plans to reuse them.

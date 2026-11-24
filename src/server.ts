@@ -93,9 +93,16 @@ function runtimeFor(runId: string): RunRuntime | null {
   const existing = runtimes.get(runId);
   if (existing) {
     // The file behind a runtime can move (archived by a CLI in another
-    // process) or be replaced (a new run): re-resolve instead of answering
-    // from a cache that points at a file nobody has any more.
-    if (existsSync(existing.file)) return existing;
+    // process) or be replaced (a new run at the same path): re-resolve
+    // instead of answering from a cache that points at a run id that is
+    // no longer in the file.
+    if (existsSync(existing.file)) {
+      try {
+        if (loadRun(existing.file).id === runId) return existing;
+      } catch {
+        // Unreadable or mid-rewrite: fall through and resolve again.
+      }
+    }
     runtimes.delete(runId);
   }
   const matches: { dir: string; found: NonNullable<ReturnType<typeof findRun>> }[] = [];
@@ -312,14 +319,18 @@ export function startServer(opts: ServeOptions): void {
   }
 
   const processStartedAt = Date.now();
-  const runnerFile = fileURLToPath(new URL('./runner.js', import.meta.url));
-  const staleBuild = (): boolean => {
-    try {
-      return statSync(runnerFile).mtimeMs > processStartedAt;
-    } catch {
-      return false;
-    }
-  };
+  // A rebuild that only touches the server or a runner module must also warn:
+  // statting just runner.js missed route/page changes shipped by those files.
+  const watchedBuild = ['runner.js', 'server.js', 'store.js', 'flow3/runner.js']
+    .map((name) => fileURLToPath(new URL(`./${name}`, import.meta.url)));
+  const staleBuild = (): boolean =>
+    watchedBuild.some((path) => {
+      try {
+        return statSync(path).mtimeMs > processStartedAt;
+      } catch {
+        return false;
+      }
+    });
 
   // -------------------------------------------------------------------------
   // API routes: /api/*
@@ -733,6 +744,9 @@ export function startServer(opts: ServeOptions): void {
     };
 
     const archiveRoute = (): void => {
+      // A run may be driven by a separate `dag run` process: only the lock
+      // proves nothing else is writing the file we are about to rename.
+      if (guardForeignLock()) return;
       if (guardIdle('stop the run before archiving it')) return;
       const target = archiveRun(rt.projectDir, rt.file);
       if (!target) {

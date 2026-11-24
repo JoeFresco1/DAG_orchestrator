@@ -12,7 +12,7 @@ export function executionProfilePatch(profile = 'flow3'): Partial<RunSettings> {
   if (profile === 'flow3') return {
     executionProfile: 'flow3', autoPlan: false, worktree: 'task', maxAttempts: 2,
     timeoutMs: 900_000, silenceMs: 180_000, silenceAction: 'kill',
-    onDepFailure: 'block', finalReview: 'off', finalReviewRounds: 0,
+    onDepFailure: 'block', finalReview: 'off', finalReviewRounds: 0, mergeRounds: 1,
   };
   if (profile !== 'lean') {
     throw new Error(`The legacy execution preset is retired. Use --profile lean to upgrade a stopped run (got ${profile}).`);
@@ -70,7 +70,7 @@ export function captureExecutionPolicy(run: Run, mode: ExecutionPolicySnapshot['
   for (const task of Object.values(run.tasks)) {
     tasks[task.id] = {
       timeoutMs: task.timeoutMs ?? run.settings.timeoutMs,
-      maxAttempts: mode === 'controller-managed' ? 1 : run.settings.executionProfile === 'flow3' ? Math.min(2, Math.max(1, task.maxAttempts)) : task.executionBudget || run.settings.executionProfile === 'lean'
+      maxAttempts: mode === 'controller-managed' ? 1 : run.settings.executionProfile === 'flow3' ? Math.max((task.harnessChain ?? run.settings.harnessChain)?.length ?? 0, Math.min(2, Math.max(1, task.maxAttempts || 2))) : task.executionBudget || run.settings.executionProfile === 'lean'
         ? task.executionBudget?.limit ?? run.settings.implementationAttempts ?? 3
         : attemptsForChain(task.maxAttempts, task.harnessChain ?? run.settings.harnessChain),
       savedMaxAttempts: task.maxAttempts,

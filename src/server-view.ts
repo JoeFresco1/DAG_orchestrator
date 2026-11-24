@@ -50,8 +50,9 @@ export function currentRun(rt: RunRuntime): Run {
   return rt.runner && (rt.runner.isRunning || rt.runner.isStopping) ? rt.runner.state : loadRun(rt.file);
 }
 
-// FNV-1a over the task graph's identity fields, so the viewer can tell a real
-// definition change from a state-only revision bump.
+// FNV-1a over exactly what `/definition` serves, so the viewer reloads on any
+// payload change (node briefs, objective, settings, model) — not just on
+// graph-shape changes.
 export function defHash(run: Run): number {
   let h = 2166136261;
   const feed = (s: string): void => {
@@ -60,10 +61,16 @@ export function defHash(run: Run): number {
       h = Math.imul(h, 16777619);
     }
   };
+  feed(run.objective);
+  feed(JSON.stringify(run.settings));
   for (const t of Object.values(run.tasks)) {
     feed(t.id);
     feed(t.title);
     feed(t.deps.join(','));
+    feed(String(t.seq));
+    feed(JSON.stringify(t.node ?? null));
+    feed(t.model ?? '');
+    feed(t.variant ?? '');
   }
   return h >>> 0;
 }

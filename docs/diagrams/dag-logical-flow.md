@@ -149,12 +149,13 @@ a canonical planning contract automatically.
 
 ```mermaid
 flowchart TD
-    A[Start or resume run] --> B[Validate attached plan, admission evidence and runtime settings]
+    A[Start or resume run] --> B[Validate attached plan (admission-time), admission evidence and runtime settings]
     B --> C{Admitted?}
-    C -->|No| S[Refuse launch with reason]
+    C -->|No| V[Plan finding: admission-time/CLI only — runtime logs a note]
     C -->|Yes| D[Acquire run lock and recover interrupted task records]
+    V --> D
     D --> E[Set up requested worktree isolation]
-    E -->|Setup fails| S
+    E -->|Setup fails| S[Refuse launch with reason]
     E -->|Ready| F[Scan pending and ready tasks in deterministic order]
     F --> G{Dependencies complete and approval gate open?}
     G -->|No| W[Leave task waiting]
@@ -173,6 +174,9 @@ flowchart TD
 Shared writes can exclude concurrent execution without adding a producer-consumer
 edge. A freed slot is refilled immediately. Failed dependency handling follows
 the configured policy; a blocked or skipped task does not become accepted work.
+Plan validation itself is admission-time (`dag plan validate`/`dag plan compile`);
+a refusal found while starting a run is logged as a note instead of refusing
+launch. Invalid runtime settings and worktree setup failures still refuse it.
 
 ## 4. One task attempt
 
@@ -214,7 +218,7 @@ landed. A task's local success does not satisfy downstream integration criteria.
 
 ```mermaid
 flowchart TD
-    A[Attempt, reviewer or merge failure] --> B{Grounded planning defect triggers hold?}
+    A[Attempt, reviewer or merge failure] --> B{Grounded planning defect triggers an admission-time hold?}
     B -->|Yes| C[Hold task and preserve evidence]
     C --> D[Stop affected execution and propose correction]
     D --> E[Validate supported stopped amendment before continuation]
@@ -235,9 +239,10 @@ flowchart TD
 ```
 
 New canonical tasks have no implicit review redo. Grounded future-file ownership
-failures hold immediately; other planning reports must meet the runtime evidence
-rules and can require repetition. Generic missing-module text alone is not proof
-of a graph defect.
+findings are admission-time records: the hold route shown above is CLI only, and
+a running task logs them as notes instead of recording a runtime hold. Other
+planning reports are logged the same way. Generic missing-module text alone is
+not proof of a graph defect.
 
 The existing `repairRounds` mechanism can requeue completed descendants broadly.
 It is different from a project-authored integration repair task and is not
@@ -306,9 +311,13 @@ still produces an unsuccessful run outcome.
 
 - `src/planning/validation.ts`: `validatePlan`
 - `src/planning/acceptance-lint.ts`: `lintAcceptance`, `forwardReferenceFailure`
+  (admission-time helper; tests only, no run-time caller)
 - `src/planning/review.ts`: `reviewPlan`, `reviewCorrectionCycle`
+  (admission-time API; `dag plan review` uses `reviewPlan`, `reviewCorrectionCycle`
+  has no run-time caller)
 - `src/planning/compile.ts`: `compilePlan`, `plannedTaskInput`
 - `src/planning/runtime.ts`: planning admission, holds and acceptance evidence
+  (admission-time/CLI-only: holds are never recorded during a run, only read)
 - `src/runner.ts`: `start`, `runTasks`, `executeTask`, `reviewPass`, `failAttempt`,
   `tryRepair`, `finalReviewPass`
 - `scripts/reliability/controller.mjs`: optional durable recovery controller

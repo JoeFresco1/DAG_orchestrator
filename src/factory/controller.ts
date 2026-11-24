@@ -1070,6 +1070,18 @@ function processConvergenceStage(run: Run, state: FactoryControllerState, file: 
 }
 
 function defaultReviewConvergencePolicy(goal: StructuredFactoryGoal, certification: Certification): ConvergencePolicy {
+  // Fail loudly with the remedy instead of letting `required-critical-flows`
+  // fail every evaluation: a requirement with no covering check can never be
+  // certified, so the run would pause on an unactionable reason forever.
+  const covers = (requirementId: string): boolean => certification.deterministicChecks.some((check) =>
+    check.status === 'pass' && (check.id.includes(safeKey(requirementId)) || (check.requirementIds ?? []).includes(requirementId)));
+  const uncovered = goal.requirements.map((requirement) => requirement.id).filter((id) => !covers(id));
+  if (uncovered.length) {
+    throw new Error(
+      `convergence cannot be satisfied: no passing deterministic check covers requirement(s) ${uncovered.join(', ')}. ` +
+      'Give a check in goal.checks a matching `requirementIds` entry, or name a check id that contains the requirement key.',
+    );
+  }
   return {
     minimumMeaningfulReviewUnits: 1,
     maximumWeightedResidualRisk: 0,
@@ -1119,7 +1131,12 @@ function measuredReviewAssessment(
   }).map((score) => [score.unit, score.risk_score]));
   const units = coverageArtifact.requestedFiles.map((path) => ({
     id: path, kind: 'code' as const,
-    riskWeight: Math.max(1, scores.get(`code:v1:file/${path}`) ?? 0), reviewed: reviewed.has(path),
+    // risk_score is a product of three 0..1 factors (risk.ts): scale it to the
+    // 0..100 weight space this coverage math expects, floored at 1 so an
+    // unmeasured file still counts once. Leaving the raw 0..1 value here made
+    // every weight collapse to 1 and "risk-weighted" coverage unweighted.
+    riskWeight: Math.max(1, Math.round((scores.get(`code:v1:file/${path}`) ?? 0) * 100)),
+    reviewed: reviewed.has(path),
   }));
   const coverage = calculateRiskCoverage(units, { files: { total: coverageArtifact.requestedFiles, reviewed: [...reviewed] } });
   saveArtifact(file, run.id, 'risk-coverage-v1.json', coverage);
@@ -1167,7 +1184,8 @@ function measuredReviewAssessment(
     criticalFlows: policy.requiredCriticalFlowIds.map((flowId) => ({
       flowId, certified: certification.status === 'certified' &&
         goal.requirements.some((requirement) => requirement.id === flowId) &&
-        certification.deterministicChecks.some((check) => check.status === 'pass' && check.id.includes(safeKey(flowId))),
+        certification.deterministicChecks.some((check) => check.status === 'pass' &&
+          (check.id.includes(safeKey(flowId)) || (check.requirementIds ?? []).includes(flowId))),
       evidence: [regressionEvidence],
     })),
     findings,
@@ -1403,7 +1421,10 @@ function qualityEvidence(file: string, state: FactoryControllerState, run: Run, 
   const deterministicChecks = goal.checks.map((check) => {
     const task = requiredTask(run, state.tasks.checks[check.id], `quality check ${check.id}`);
     const evidence = evidenceForTask(file, run, task, 'command');
-    return { id: check.id, status: 'pass' as const, evidence: [{ uri: evidence.uri, sha256: evidence.sha256 }] };
+    return {
+      id: check.id, status: 'pass' as const, evidence: [{ uri: evidence.uri, sha256: evidence.sha256 }],
+      ...(check.requirementIds?.length ? { requirementIds: [...check.requirementIds] } : {}),
+    };
   });
   const reviewTask = requiredTask(run, state.tasks.review, 'implementation review');
   const review = evidenceForTask(file, run, reviewTask, 'review');
