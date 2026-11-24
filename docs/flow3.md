@@ -440,8 +440,11 @@ worker failure still uses its normal implementation retry first and can ask for
 diagnosis if those attempts are spent. Recovery requires a repair harness and
 remaining node repair allowance. The investigator works from the original task
 scope and the runner rejects partial edits outside that scope or changes to
-frozen acceptance inputs before requesting diagnosis. A confirmed defect uses
-the existing in-place repair and the task's original verification before landing.
+frozen acceptance inputs before requesting diagnosis. Compare existing verifier
+scripts, tests, configuration, and registered inputs against the original task
+base. Resume checks that base again before verifying saved repair edits or
+landing a recovered candidate. A confirmed defect uses the existing in-place
+repair and the task's original verification before landing.
 
 Unclassified local-verification and checkpoint failures use the same investigator.
 This defaults on; `flow3.failureInvestigation: false` disables it. The command is
@@ -476,6 +479,8 @@ requires one completed owner and an editable file. It can dispatch one such
 repair per run using a round from the existing checkpoint repair pool. The repair
 may edit only that file. The runner reruns the final checks and independent review
 on the resulting source, and the original rejection remains in review history.
+Per-task re-review shows the repaired file at that revision alongside the owner's
+original file scope.
 Disputed findings, protected inputs, missing verdicts, and reviewer execution
 failures hold for inspection. The recovery and follow-up review respect any
 configured quota reserve. `failureInvestigation: false` disables this route.

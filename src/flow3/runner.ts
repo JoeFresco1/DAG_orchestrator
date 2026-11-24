@@ -38,6 +38,12 @@ const definition = (task: Task) => hash(JSON.stringify({ node: task.node, spec: 
 const failure = (message: string, kind: FailureKind = 'exit') => Object.assign(new Error(message), { kind });
 const checkpointRepair = (task: Task) => !!(task.node?.repair_of || task.nodeState?.repairCheckpoint);
 
+/** Parse git diff --no-renames --name-status -z without interpreting path quoting. */
+function diffPaths(output: string): { status: string; file: string }[] {
+  const entries = output.split('\0');
+  return entries.flatMap((file, index) => index % 2 === 1 && file ? [{ status: entries[index - 1], file }] : []);
+}
+
 /** Ordinary Flow 3.0 runs. Factory controllers retain ownership of their own lifecycle. */
 export class FlowRunner {
   isRunning = false;
@@ -504,6 +510,7 @@ export class FlowRunner {
       if (saved) {
         if (saved.definition !== definition(task)) throw failure('Saved verified candidate belongs to a changed node; edit/retry must clear its candidate explicitly', 'integration');
         if (task.nodeState?.repairContext) this.assertRepairAuthority(task);
+        this.assertSavedWorkVerification(task, worker.path, saved.base, saved.commit);
         task.status = 'running'; this.save();
         await this.land(task, saved);
         return this.complete(task);
@@ -685,15 +692,16 @@ export class FlowRunner {
     const path = worker.path;
     const modified = git(path, ['diff', '--no-renames', '--name-status', '-z', attempt.base, '--']);
     const status = git(path, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames']);
-    const changed = modified.stdout.split('\0').filter((_, index) => index % 2 === 1);
+    const changed = diffPaths(modified.stdout);
     const untracked = status.stdout.split('\0').filter(entry => entry.startsWith('?? ')).map(entry => entry.slice(3));
     const owned = task.node!.touches;
     const frozen = this.protectedPaths();
     if (git(path, ['rev-parse', 'HEAD']).stdout !== attempt.attemptHead || modified.code || status.code ||
-      [...changed, ...untracked].some(file => !owned.some(allowed => overlaps(file, allowed)) || frozen.some(protectedPath => overlaps(file, protectedPath)))) {
+      [...changed.map(change => change.file), ...untracked].some(file => !owned.some(allowed => overlaps(file, allowed)) || frozen.some(protectedPath => overlaps(file, protectedPath)))) {
       this.event('note', task.id, 'Work recovery held: unverified changes exceed the authored worktree boundary');
       throw error;
     }
+    this.assertPreexistingVerification(task, path, attempt.base, changed);
 
     const diagnosis = await this.investigateFailure(task.id, command, output, { ...decision, action: 'hold' }, path, owned, { work: { task: workTask, harness } });
     if (diagnosis.action === 'repair' && !await this.recoveryReserveAvailable(harness)) {
@@ -705,6 +713,29 @@ export class FlowRunner {
     }
     return this.repairInPlace(task, worker, harness, workTask);
   }
+  private repairCheckCommands(task: Task, scripts: Record<string, unknown>): string[] {
+    return checkScriptCommands([task.node!.verify, ...this.commands('wave'), ...this.commands('final')], scripts);
+  }
+  private assertPreexistingVerification(task: Task, path: string, base: string, changes: ReturnType<typeof diffPaths>): void {
+    const manifest = git(path, ['show', `${base}:package.json`]);
+    const scripts = manifest.code === 0 ? JSON.parse(manifest.stdout).scripts ?? {} : {};
+    const commands = this.repairCheckCommands(task, scripts);
+    const frozen = this.protectedPaths();
+    const changed = changes.find(({ status, file }) => status !== 'A' && (protectedRepairPath(file) ||
+      frozen.some(protectedPath => overlaps(file, protectedPath)) || commands.some(command => commandMentionsPath(command, file))));
+    if (changed) throw failure(`Repair policy violation: failed work changed a pre-existing verification input: ${changed.file}`, 'integration');
+  }
+  private assertSavedWorkVerification(task: Task, path: string, workerBase: string, head?: string): void {
+    const context = task.nodeState?.repairContext;
+    if (!context?.failedChecks.some(check => check.origin === 'work')) return;
+    // Failed retries can advance the worker HEAD. Recover the original integration ancestor.
+    const source = context.identity?.source;
+    const base = source && git(path, ['merge-base', source, workerBase]);
+    if (!base || base.code || !base.stdout) throw failure('Repair policy violation: cannot confirm the original verification inputs', 'integration');
+    const diff = git(path, ['diff', '--no-renames', '--name-status', '-z', base.stdout, ...(head ? [head] : []), '--']);
+    if (diff.code) throw failure('Repair policy violation: cannot inspect saved work against the original verification inputs', 'integration');
+    this.assertPreexistingVerification(task, path, base.stdout, diffPaths(diff.stdout));
+  }
   /** Resume verification of saved repair edits without another coding dispatch or allowance. */
   private async recoverRepair(task: Task, worker: Worker): Promise<boolean> {
     const saved = task.nodeState, baseline = saved?.repairBaseline, path = saved?.worker;
@@ -715,6 +746,7 @@ export class FlowRunner {
     if (!changed.length) throw failure('Repair recovery held: no saved source changes; no additional repair allowance', 'budget');
     for (const file of changed) if (!task.node!.touches.some(p => overlaps(p, file)) || protectedRepairPath(file) || baseline.protectedPaths.some(p => overlaps(p, file))) throw failure(`Repair recovery policy violation: outside allowed scope or protected source: ${file}`, 'integration');
     this.assertRepairAuthority(task);
+    this.assertSavedWorkVerification(task, path, baseline.head);
     const context = saved!.repairContext;
     if (!context || context.authority !== 'flow3-automatic') throw failure('Repair recovery lacks persisted authority', 'integration');
     this.assertReviewRepairFile(path, context);
@@ -956,7 +988,7 @@ export class FlowRunner {
     const before = snapshot(worker.path), head = git(worker.path, ['rev-parse', 'HEAD']).stdout;
     const packageFile = join(worker.path, 'package.json');
     const scripts = existsSync(packageFile) ? JSON.parse(readFileSync(packageFile, 'utf8')).scripts ?? {} : {};
-    const checks = checkScriptCommands([task.node!.verify, ...this.commands('wave'), ...this.commands('final')], scripts);
+    const checks = this.repairCheckCommands(task, scripts);
     const protectedPaths = [...this.protectedPaths(), ...[...before.keys()].filter(path => /\.(?:[cm]?[jt]sx?|py|sh|ps1|bat|cmd|rb)$/i.test(path) && checks.some(command => commandMentionsPath(command, path)))];
     const spec = repairBrief(task, protectedPaths, this.state.flowState?.nodeRepairs?.[task.id]?.history);
     task.nodeState!.repairBaseline = { head, files: [...before], protectedPaths }; this.save();
@@ -1509,6 +1541,21 @@ export class FlowRunner {
   private usedFinalReviewRecovery(): boolean {
     return !!this.state.flowState!.repairIntents?.some(intent => intent.context.failedChecks.some(result => result.origin === 'final-review'));
   }
+  private finalReviewRange(check: Checkpoint, owner: Task, perTask: boolean): { base: string; head: string; paths: string[] } {
+    const head = (perTask ? owner.diffHead : undefined) ?? check.head;
+    const base = (perTask ? owner.diffBase : this.state.flowState!.integrationBase) ?? head;
+    if (!perTask) return { base, head, paths: [] };
+    const repaired = this.completedOwners(check).flatMap(task => {
+      const context = task.nodeState?.repairContext;
+      return context?.failedChecks.some(result => result.origin === 'final-review') ? context.scope : [];
+    }).filter(file => owner.node?.touches.some(owned => overlaps(file, owned)));
+    if (!repaired.length) return { base, head, paths: [] };
+
+    const original = git(this.integration!.path, ['diff', '--no-renames', '--name-status', '-z', base, head]);
+    if (original.code) throw Error(`Cannot read original review scope for ${owner.id}: ${original.stderr}`);
+    const files = [...new Set([...diffPaths(original.stdout).map(change => change.file), ...repaired])];
+    return { base, head: check.head, paths: ['--', ...files.map(file => `:(literal)${file}`)] };
+  }
   private async recoverFinalReview(check: Checkpoint, rejection: CheckResult): Promise<boolean> {
     if (!this.canRepair() || this.stopped() || this.integrationTainted || this.usedFinalReviewRecovery()) return false;
     const scope = [...new Set(this.completedOwners(check).filter(task => !checkpointRepair(task)).flatMap(task => task.node?.touches ?? []))];
@@ -1545,15 +1592,16 @@ export class FlowRunner {
         const perTask = this.state.settings.finalReview === 'per-task';
         const scope = (perTask ? [owner] : tasks).map(t => ({ id: t.id, goal: t.node?.goal }));
         const spec = `Review accepted identity ${JSON.stringify(check.identity)} against requirements ${JSON.stringify(this.state.planning?.manifest ?? this.state.objective)}. ${JSON.stringify(scope)}\nReview scope: ${owner.id}. Inspect the scoped diff and the final integrated source, including any interactions that affect the scope. Cite the repository-relative file path and concrete evidence for each finding. Do not modify files. A negative analytical outcome is not inherently a defect. End with VERDICT: PASS or VERDICT: FAIL: reason.`;
-        const head = (perTask ? owner.diffHead : undefined) ?? check.head;
-        const base = (perTask ? owner.diffBase : flow.integrationBase) ?? head;
-        const diff = git(this.integration!.path, ['diff', base, head]).stdout;
+        const { base, head, paths } = this.finalReviewRange(check, owner, perTask);
+        const range = [base, head, ...paths];
+        const diff = git(this.integration!.path, ['diff', ...range]);
+        if (diff.code) throw Error(`Cannot read review diff for ${owner.id}: ${diff.stderr}`);
         const directory = this.opts.file ? join(runPaths(this.opts.file).dir, 'reviews') : join(tmpdir(), `dag-flow3-review-${this.state.id}`);
         mkdirSync(directory, { recursive: true });
-        const diffFile = join(directory, `flow3-${check.id}-${owner.id}.diff`); writeFileSync(diffFile, diff);
+        const diffFile = join(directory, `flow3-${check.id}-${owner.id}.diff`); writeFileSync(diffFile, diff.stdout);
         const result = await this.phase({ ...owner, spec }, 'review', command, this.integration!.path, undefined, owner,
-          { diffFile, diffBase: base, diffHead: head, diffStat: git(this.integration!.path, ['diff', '--stat', base, head]).stdout,
-            files: git(this.integration!.path, ['diff', '--name-only', base, head]).stdout });
+          { diffFile, diffBase: base, diffHead: head, diffStat: git(this.integration!.path, ['diff', '--stat', ...range]).stdout,
+            files: git(this.integration!.path, ['diff', '--name-only', ...range]).stdout });
         output += result.output + '\n'; flow.review.output = output; this.save();
 
         if (this.reviewInputsChanged(check)) throw Error('Frozen acceptance inputs or source changed during review');
