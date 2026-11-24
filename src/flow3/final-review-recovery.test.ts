@@ -30,6 +30,7 @@ function fixture(settings: FlowSettings = {}) {
 
 function runner(f: ReturnType<typeof fixture>, mode: 'repair' | 'dispute' | 'different-finding' | 'no-verdict' | 'outside-scope' | 'quota' = 'repair', interruptAtIntent = false) {
   const real = shellExecutor(f.cwd), calls: string[] = [];
+  const packets: { task: string; diff: string; files: string; head: string; checkout: string }[] = [];
   const persist = (run: typeof f.run) => {
     saveRun(run, f.file);
     if (interruptAtIntent && run.flowState?.repairIntents?.some(intent => intent.status === 'pending')) {
@@ -53,6 +54,7 @@ function runner(f: ReturnType<typeof fixture>, mode: 'repair' | 'dispute' | 'dif
     }
     if (phase === 'review') {
       assert.equal(context.readOnly, true);
+      packets.push({ task: task.id, diff: readFileSync(context.diffFile!, 'utf8'), files: context.files!, head: context.diffHead!, checkout: git(cwd, ['rev-parse', 'HEAD']).stdout });
       const reason = readFileSync(join(cwd, doc), 'utf8').trim() === stale.trim() ? finding : mode === 'different-finding' ? `${doc} still omits a fact` : undefined;
       const output = mode === 'no-verdict' ? finding : reason ? `${reason}\nVERDICT: FAIL: ${reason}` : 'VERDICT: PASS';
       return { exitCode: 0, output };
@@ -80,7 +82,7 @@ function runner(f: ReturnType<typeof fixture>, mode: 'repair' | 'dispute' | 'dif
     }
     return real(task, context, command);
   } });
-  return { runner, calls };
+  return { runner, calls, packets };
 }
 
 test('final review recovery repairs the stale owned document and repeats final verification on a different commit', async () => {
@@ -99,6 +101,25 @@ test('final review recovery repairs the stale owned document and repeats final v
   assert.equal(f.run.tasks.contract.attempts, 1);
   assert.equal(f.run.tasks.core.attempts, 1);
   assert.equal(git(f.cwd, ['show', `dag/${f.run.id}:${doc}`]).stdout, updated.trim());
+});
+
+test('per-task re-review sends the repaired file at the accepted revision and keeps the other task diff scoped', async () => {
+  const f = fixture();
+  f.run.settings.finalReview = 'per-task';
+  const { runner: r, packets } = runner(f);
+  await r.start();
+  assert.equal(r.result?.flow3?.passed, true, JSON.stringify(r.result));
+  const contract = packets.filter(packet => packet.task === 'contract');
+  assert.equal(contract.length, 2);
+  assert.ok(contract[0].diff.includes(`+${stale.trim()}`));
+  assert.ok(contract[1].diff.includes(`+${updated.trim()}`));
+  assert.ok(!contract[1].diff.includes(stale.trim()));
+  assert.equal(contract[1].files, doc);
+  assert.equal(contract[1].head, contract[1].checkout);
+  const core = packets.find(packet => packet.task === 'core')!;
+  assert.equal(core.files, 'core.mjs');
+  assert.equal(core.head, f.run.tasks.core.diffHead);
+  assert.ok(!core.diff.includes(doc));
 });
 
 test('final review recovery holds on a protected file, a dispute, an absent verdict, or exhausted recovery authority', async () => {

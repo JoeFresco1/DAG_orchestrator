@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -12,15 +13,15 @@ import { validateFlowSettings, type FlowSettings } from './contracts.js';
 
 const ok = { exitCode: 0, output: 'ok' };
 const broken = 'export const amount = 41;\n', fixed = 'export const amount = 42;\n';
-function fixture(settings: FlowSettings = {}) {
+function fixture(settings: FlowSettings = {}, checkFile = 'check.mjs') {
   const cwd = gitRepo(), file = join(cwd, 'dag.run.json');
-  writeFileSync(join(cwd, 'check.mjs'), "import {amount} from './amount.mjs'; if(amount!==42){console.error('DOMAIN_AMOUNT_MISMATCH');process.exit(1)}console.log('amount verified');\n");
-  git(cwd, ['add', 'check.mjs']);
+  writeFileSync(join(cwd, checkFile), "import {amount} from './amount.mjs'; if(amount!==42){console.error('DOMAIN_AMOUNT_MISMATCH');process.exit(1)}console.log('amount verified');\n");
+  git(cwd, ['add', checkFile]);
   git(cwd, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'immutable check']);
   const { run } = compileFlowPlan({ version: 3, title: 'last resort', nodes: [
-    { id: 'amount', goal: 'Return the required amount', depends_on: [], touches: ['amount.mjs'], creates: ['amount.mjs'], relies_on: [], cmd: 'implement', verify: 'node check.mjs' },
+    { id: 'amount', goal: 'Return the required amount', depends_on: [], touches: ['amount.mjs'], creates: ['amount.mjs'], relies_on: [], cmd: 'implement', verify: `node ${checkFile}` },
     { id: 'peer', goal: 'Independent work', depends_on: [], touches: ['peer.txt'], creates: [], relies_on: [], cmd: 'implement', verify: 'git diff --check' },
-  ], settings: { waveChecks: ['git diff --check'], finalChecks: ['node check.mjs'], repairCommand: 'agent {spec}', ...settings } });
+  ], settings: { waveChecks: ['git diff --check'], finalChecks: [`node ${checkFile}`], repairCommand: 'agent {spec}', ...settings } });
   return { cwd, file, run };
 }
 type Fixture = ReturnType<typeof fixture>;
@@ -67,6 +68,10 @@ function workRecoveryFixture(mode: 'unknown' | 'exhausted' | 'retry' | 'protecte
   delete f.run.tasks.peer;
   f.run.tasks.amount.model = 'selected-model';
   f.run.tasks.amount.variant = 'xhigh';
+  if (mode === 'unknown') {
+    f.run.tasks.amount.node!.touches.push('amount.test.mjs');
+    f.run.tasks.amount.node!.creates.push('amount.test.mjs');
+  }
   f.run.settings.concurrency = 1;
   const real = shellExecutor(f.cwd), calls: string[] = [];
   const diagnostic = mode === 'exhausted' || mode === 'retry' ? 'AssertionError: amount rejected' : 'Unexpected application worker exit';
@@ -81,6 +86,7 @@ function workRecoveryFixture(mode: 'unknown' | 'exhausted' | 'retry' | 'protecte
         return ok;
       }
       writeFileSync(join(cwd, 'amount.mjs'), broken + note);
+      if (mode === 'unknown') writeFileSync(join(cwd, 'amount.test.mjs'), '// New test owned by this task\n');
       if (mode === 'unowned') writeFileSync(join(cwd, 'not-owned.txt'), 'keep for inspection');
       return { exitCode: 1, output: mode === 'auth' ? 'HTTP 401 authentication failed' : diagnostic };
     }
@@ -123,7 +129,33 @@ test('work recovery diagnoses the first unfamiliar failure or a concrete failure
     if (mode !== 'retry') assert.equal(f.run.flowState!.nodeRepairs!.amount.history[0].failedChecks[0].origin, 'work');
     assert.equal(f.run.flowState!.repairRound, 0);
     assert.equal(git(f.cwd, ['show', `dag/${f.run.id}:amount.mjs`]).stdout, (fixed + '// Useful implementation already saved\n').trim());
+    if (mode === 'unknown') assert.match(git(f.cwd, ['show', `dag/${f.run.id}:amount.test.mjs`]).stdout, /New test owned by this task/);
   }));
+});
+
+test('work recovery holds before dispatch if a failed worker weakens an existing check in its own scope', async () => {
+  const checkFile = 'prove-amount.mjs';
+  const f = fixture({}, checkFile);
+  delete f.run.tasks.peer;
+  f.run.tasks.amount.node!.touches.push(checkFile);
+  const calls: string[] = [], real = shellExecutor(f.cwd);
+  const r = new DagRunner(f.run, { cwd: f.cwd, file: f.file, persist: state => saveRun(state, f.file), executor: async (task, ctx, command) => {
+    const phase = ctx.env!.DAG_PHASE!;
+    calls.push(phase);
+    if (phase === 'work') {
+      const check = join(ctx.cwd!, checkFile);
+      writeFileSync(join(ctx.cwd!, 'amount.mjs'), broken);
+      writeFileSync(check, readFileSync(check, 'utf8').replace('!==42', '!==41'));
+      return { exitCode: 1, output: 'Unexpected application worker exit' };
+    }
+    return real(task, ctx, command);
+  } });
+  await r.start();
+  assert.deepEqual(calls.filter(phase => ['investigate', 'repair', 'verify'].includes(phase)), []);
+  assert.equal(r.result?.flow3?.passed, false);
+  assert.match(f.run.tasks.amount.result!, /pre-existing verification input: prove-amount.mjs/);
+  assert.match(git(f.cwd, ['show', `${f.run.tasks.amount.commit}:${checkFile}`]).stdout, /!==41/);
+  assert.match(git(f.cwd, ['show', `dag/${f.run.id}:${checkFile}`]).stdout, /!==42/);
 });
 
 test('work recovery preserves failed source and holds for protected edits, scope violations, auth, quota, or a disputed diagnosis', async () => {
@@ -138,7 +170,7 @@ test('work recovery preserves failed source and holds for protected edits, scope
   }));
 });
 
-test('work recovery resumes and verifies edits after process death without another worker or recovery dispatch', async () => {
+function interruptedWorkRecovery() {
   const f = fixture();
   delete f.run.tasks.peer;
   saveRun(f.run, f.file);
@@ -166,6 +198,11 @@ test('work recovery resumes and verifies edits after process death without anoth
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', script, f.file, f.cwd], { encoding: 'utf8', windowsHide: true, timeout: 90000 });
   assert.equal(child.status, 73, child.stderr);
   f.run = loadRun(f.file);
+  return f;
+}
+
+test('work recovery resumes and verifies edits after process death without another worker or recovery dispatch', async () => {
+  const f = interruptedWorkRecovery();
   assert.equal(f.run.flowState!.nodeRepairs!.amount.used, 1);
   assert.equal(f.run.tasks.amount.attempts, 1);
   const real = shellExecutor(f.cwd), calls: string[] = [];
@@ -178,6 +215,30 @@ test('work recovery resumes and verifies edits after process death without anoth
   assert.equal(resumed.result?.flow3?.passed, true, JSON.stringify(resumed.result));
   assert.equal(f.run.flowState!.nodeRepairs!.amount.used, 1);
   assert.equal(f.run.tasks.amount.attempts, 1);
+});
+
+test('work recovery refuses old saved repair state whose baseline already contains a weakened verifier', async () => {
+  const f = interruptedWorkRecovery();
+  const state = f.run.tasks.amount.nodeState!;
+  const check = join(state.worker!, 'check.mjs');
+  const weakened = readFileSync(check, 'utf8').replace('!==42', '!==41');
+  writeFileSync(check, weakened);
+  // A previous runner could record the edited verifier as part of its pre-repair snapshot.
+  state.repairBaseline!.files = state.repairBaseline!.files.map(([file, digest]) =>
+    [file, file === 'check.mjs' ? createHash('sha256').update(weakened).digest('hex') : digest]);
+  saveRun(f.run, f.file);
+
+  const calls: string[] = [], real = shellExecutor(f.cwd);
+  const r = new DagRunner(f.run, { cwd: f.cwd, file: f.file, persist: run => saveRun(run, f.file), executor: (task, context, command) => {
+    calls.push(context.env!.DAG_PHASE!);
+    return real(task, context, command);
+  } });
+  await r.start();
+  assert.deepEqual(calls.filter(phase => ['work', 'investigate', 'repair', 'verify'].includes(phase)), []);
+  assert.equal(r.result?.flow3?.passed, false);
+  assert.match(f.run.tasks.amount.result!, /pre-existing verification input: check.mjs/);
+  assert.equal(f.run.flowState!.nodeRepairs!.amount.used, 1);
+  assert.match(git(f.cwd, ['show', `dag/${f.run.id}:check.mjs`]).stdout, /!==42/);
 });
 
 test('invalid, speculative, protected, transcript-only and source-mutating proposals hold; independent work continues', async () => {
