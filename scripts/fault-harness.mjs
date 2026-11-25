@@ -62,10 +62,13 @@ const executor = async (task, ctx, command) => {
       if (config.sharedFile && config.conflictAware) {
         const target = join(ctx.cwd, config.sharedFile);
         const prior = existsSync(target) ? readFileSync(target, 'utf8') : '';
-        const redo = Boolean(ctx?.lastRejection);
+        const prompt = String(task.spec ?? '');
+        const retry = /Previous failure:/.test(prompt) ? prompt.slice(prompt.indexOf('Previous failure:')) : null;
+        const feedback = ctx?.lastRejection ?? retry;
+        const redo = Boolean(feedback);
         if (redo && prior.trim()) appendFileSync(target, `${task.id}\n`);
         else writeFileSync(target, `${task.id}\n`);
-        record({ event: 'conflict-aware', task: task.id, redo, feedback: ctx?.lastRejection ?? null, prior });
+        record({ event: 'conflict-aware', task: task.id, redo, feedback, prior });
       } else if (config.sharedFile) {
         writeFileSync(join(ctx.cwd, config.sharedFile), `${task.id}\n`);
       }
@@ -85,7 +88,7 @@ const executor = async (task, ctx, command) => {
       await new Promise((done) => child.on('close', done));
     } else {
       marker(`WORKER_STARTED ${task.id} fast`);
-      await sleep(config.workMs ?? 40);
+      await sleep(config.workDelays?.[task.id] ?? config.workMs ?? 40);
     }
     record({ event: 'end', task: task.id, cmd, phase });
     return { exitCode: 0, output: 'ok' };

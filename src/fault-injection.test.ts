@@ -107,11 +107,12 @@ function workStarts(logDir: string): number {
 function flowRun(nodes: unknown[], settings: Record<string, unknown> = {}) {
   const repo = gitRepo();
   const file = join(repo, 'dag.run.json');
-  const { concurrency, ...flowSettings } = settings;
+  const { concurrency, mergeRounds, ...flowSettings } = settings;
   const { run } = compileFlowPlan({ version: 3, title: 'fault', nodes, settings: {
     waveChecks: ['wave'], finalChecks: ['full'], repairRounds: 0, ...flowSettings,
   } });
   if (typeof concurrency === 'number') run.settings.concurrency = concurrency;
+  if (typeof mergeRounds === 'number') run.settings.mergeRounds = mergeRounds;
   saveRun(run, file);
   return { repo, file, run };
 }
@@ -538,6 +539,9 @@ test('T3 Flow 3 undeclared overlap without conflictCommand: failed node, no reim
   await h.exited;
   const result = JSON.parse(line.slice('HARNESS_RESULT '.length));
   const saved = loadRun(file);
+  const tasksAfter = Object.fromEntries(Object.values(saved.tasks).map((task) => [task.id, {
+    status: task.status, attempts: task.attempts, mergeRetries: task.mergeRetries,
+  }]));
   observe('t3-flow3-overlap-no-resolver', {
     runId: run.id,
     passed: result?.flow3?.passed ?? null,
@@ -547,7 +551,12 @@ test('T3 Flow 3 undeclared overlap without conflictCommand: failed node, no reim
     issues: result?.flow3?.issues ?? [],
     workStarts: workStarts(dir),
     attempts: Object.fromEntries(Object.values(saved.tasks).map((task) => [task.id, task.attempts])),
+    tasksAfter,
   });
+  assert.equal(result?.flow3?.passed, true, 'Flow 3 must redo the conflict on the merged base');
+  assert.equal(result?.completed?.length, 2);
+  assert.equal(workStarts(dir), 3, 'one node is redone once; the other only runs once');
+  assert.ok(Object.values(tasksAfter).some((task) => task.mergeRetries === 1));
 });
 
 test('T3 classic worktree task undeclared overlap: conflict is redone on the merged base', async () => {
@@ -670,6 +679,58 @@ test('T3b classic and lean: conflict feedback reaches the redo and both writers 
   assert.equal(lean.bothWriters, true, 'lean redo must keep both writers');
 });
 
+test('T3b Flow 3: conflict feedback reaches the no-resolver redo and both writers survive', async () => {
+  const dir = tempDir();
+  const { repo, file, run } = flowRun([
+    { id: 'a', goal: 'a', depends_on: [], touches: ['a.txt'], creates: [], relies_on: [], cmd: 'work-a', verify: 'verify-a' },
+    { id: 'b', goal: 'b', depends_on: [], touches: ['b.txt'], creates: [], relies_on: [], cmd: 'work-b', verify: 'verify-b' },
+  ], { concurrency: 2 });
+  const config = { repo, file, mode: 'flow3', concurrency: 2, logDir: dir, conflictAware: true, sharedFile: 'shared.txt', workMs: 20, checkMs: 10 };
+  const h = startHarness(config);
+  const line = await h.waitFor('HARNESS_RESULT', 90_000);
+  await h.exited;
+  const result = JSON.parse(line.slice('HARNESS_RESULT '.length));
+  const head = git(repo, ['rev-parse', `dag/${run.id}`]).stdout;
+  const shared = git(repo, ['show', `${head}:shared.txt`]).stdout.trim();
+  const feedback = executorLog(dir).filter((event) => (event as { event?: string }).event === 'conflict-aware').map((event) => event as { redo?: boolean; feedback?: string; prior?: string });
+  observe('t3b-flow3-conflict-aware', { runId: run.id, shared, feedback, passed: result?.flow3?.passed ?? null, completed: result?.completed ?? [] });
+  assert.equal(result?.flow3?.passed, true);
+  assert.ok(shared.split(/\r?\n/).includes('a') && shared.split(/\r?\n/).includes('b'), 'both writers must survive the redo');
+  assert.ok(feedback.some((entry) => entry.redo && /conflict/i.test(entry.feedback ?? '')), 'the redo must receive the conflict feedback');
+});
+
+test('T3b Flow 3: repeated conflicts stop at mergeRounds instead of looping', async () => {
+  const dir = tempDir();
+  const { repo, file, run } = flowRun([
+    { id: 'a', goal: 'a', depends_on: [], touches: ['a.txt'], creates: [], relies_on: [], cmd: 'work-a', verify: 'verify-a' },
+    { id: 'b', goal: 'b', depends_on: [], touches: ['b.txt'], creates: [], relies_on: [], cmd: 'work-b', verify: 'verify-b' },
+    { id: 'd', goal: 'd', depends_on: [], touches: ['d.txt'], creates: [], relies_on: [], cmd: 'work-d', verify: 'verify-d' },
+  ], { concurrency: 3, mergeRounds: 1 });
+  const config = {
+    repo, file, mode: 'flow3', concurrency: 3, logDir: dir, sharedFile: 'shared.txt',
+    workDelays: { a: 10, b: 40, d: 80 }, workMs: 40, checkMs: 10,
+  };
+  const h = startHarness(config);
+  const line = await h.waitFor('HARNESS_RESULT', 120_000);
+  await h.exited;
+  const result = JSON.parse(line.slice('HARNESS_RESULT '.length));
+  const saved = loadRun(file);
+  const tasks = Object.fromEntries(Object.values(saved.tasks).map((task) => [task.id, {
+    status: task.status, attempts: task.attempts, mergeRetries: task.mergeRetries, failureKind: task.failureKind,
+  }]));
+  observe('t3b-flow3-merge-cap', {
+    runId: run.id,
+    workStarts: workStarts(dir),
+    tasks,
+    failed: result?.failed ?? [],
+    stopped: result?.stopped ?? null,
+    issues: result?.flow3?.issues ?? [],
+  });
+  assert.ok(Object.values(tasks).some((task) => task.status === 'failed' && task.failureKind === 'merge'), 'a node that re-conflicts must stop at the cap');
+  assert.ok(Object.values(tasks).every((task) => (task.mergeRetries ?? 0) <= 1), 'no node may exceed mergeRounds');
+  assert.ok(workStarts(dir) <= 5, 'merge retries must be bounded and must not loop');
+});
+
 test('T2 orphan reaping is scoped to recorded pids and does not touch another run', async () => {
   const dir = tempDir();
   const repo = gitRepo();
@@ -752,7 +813,11 @@ test('T2 recovery is resumable after interruption between salvage and worktree r
     failed: result?.failed ?? [],
   });
   assert.ok(refsAfter.length > 0, 'salvage ref must survive the interrupted recovery');
-  assert.equal(existsSync(task.path), false, 'the next recovery pass must remove the worktree');
+  assert.deepEqual(
+    worktrees(repo).map((entry) => entry.path).filter((path) => resolve(path) !== resolve(repo)),
+    [],
+    'the next recovery pass must remove every dead-run worktree',
+  );
   assert.equal(git(repo, ['show', `${salvageCommit}:uncommitted.txt`]).stdout.trim(), 'keep me');
   assert.deepEqual(result?.completed?.length, 1);
 });
