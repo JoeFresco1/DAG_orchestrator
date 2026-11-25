@@ -1187,12 +1187,61 @@ export class FlowRunner {
     appendFileSync(file, data); this.logBytes.set(key, bytes + data.length);
   }
 
+  /** True only when the interrupted merge is provably this candidate on this base. */
+  private pendingMergeIsClean(path: string, candidate: Candidate): boolean {
+    const head = git(path, ['rev-parse', 'HEAD']).stdout;
+    const mergeHead = git(path, ['rev-parse', '--verify', 'MERGE_HEAD']);
+    if (mergeHead.code !== 0 || head !== candidate.base || mergeHead.stdout.trim() !== candidate.commit) return false;
+    if (git(path, ['ls-files', '-u']).stdout.trim()) return false;
+    const status = git(path, ['status', '--porcelain']).stdout.split(/\r?\n/).filter(Boolean);
+    if (status.some((line) => line.startsWith('??') || line[1] !== ' ')) return false;
+    const expected = git(path, ['merge-tree', '--write-tree', head, candidate.commit]);
+    if (expected.code !== 0) return false;
+    const expectedTree = expected.stdout.split(/\r?\n/)[0]?.trim();
+    const staged = git(path, ['write-tree']);
+    return staged.code === 0 && Boolean(expectedTree) && staged.stdout.trim() === expectedTree;
+  }
+
+  /** Preserve an interrupted merge's index and any unexpected work before aborting it. */
+  private preserveInterruptedMerge(path: string, task: Task): void {
+    const dir = this.opts.file ? join(runPaths(this.opts.file).dir, 'salvage') : tmpdir();
+    try {
+      mkdirSync(dir, { recursive: true });
+      const id = `${this.state.id}-${task.id}-${Date.now()}`;
+      writeFileSync(join(dir, `${id}.staged.patch`), git(path, ['diff', '--binary', '--cached']).stdout, 'utf8');
+      writeFileSync(join(dir, `${id}.worktree.patch`), git(path, ['diff', '--binary']).stdout, 'utf8');
+      writeFileSync(join(dir, `${id}.untracked.txt`), git(path, ['ls-files', '--others', '--exclude-standard']).stdout, 'utf8');
+      const tree = git(path, ['write-tree']);
+      if (tree.code === 0) {
+        git(this.repo, ['update-ref', `refs/dag-salvage/${this.state.id}-${task.id}-interrupted-index`, tree.stdout.trim()]);
+      }
+      this.event('note', task.id, `preserved an unexpected interrupted merge under ${dir}`);
+    } catch (error) {
+      this.event('note', task.id, `could not fully preserve an unexpected interrupted merge: ${(error as Error).message}`);
+    }
+  }
+
   private async land(task: Task, candidate: Candidate): Promise<void> {
     const queued = Date.now();
     const land = async () => {
       if (this.stopped()) throw failure('Stopped before landing', 'killed');
       const path = this.integration!.path;
-      const head = git(path, ['rev-parse', 'HEAD']).stdout;
+      let head = git(path, ['rev-parse', 'HEAD']).stdout;
+      if (git(path, ['rev-parse', '--verify', 'MERGE_HEAD']).code === 0) {
+        if (this.pendingMergeIsClean(path, candidate)) {
+          const committed = git(path, ['-c', 'user.name=DAG Orchestrator', '-c', 'user.email=dag@localhost', '-c', 'core.hooksPath=', 'commit', '--allow-empty', '-m', `dag: integrate ${task.id}`], undefined, this.settings.phaseTimeouts?.land ?? PHASE_TIMEOUTS.land);
+          if (committed.code === 0) {
+            task.diffBase = head;
+            task.diffHead = git(path, ['rev-parse', 'HEAD']).stdout;
+            this.event('note', task.id, 'completed the pending clean merge left by an interrupted land');
+            return;
+          }
+        }
+        this.preserveInterruptedMerge(path, task);
+        const aborted = git(path, ['merge', '--abort']);
+        if (aborted.code !== 0) git(path, ['reset', '--hard', head]);
+        head = git(path, ['rev-parse', 'HEAD']).stdout;
+      }
       // A crash after merge but before completion cannot cost another implementation attempt.
       if (git(path, ['merge-base', '--is-ancestor', candidate.commit, 'HEAD']).code !== 0) {
         task.diffBase = head;

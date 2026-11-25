@@ -9,7 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DagRunner, type Executor } from './runner.js';
 import { createTaskWorktree, ensureIntegrationWorktree, git } from './git-worktree.js';
-import { addTask, loadRun, newRun, saveRun } from './store.js';
+import { addTask, loadRun, newRun, runPaths, saveRun } from './store.js';
 import { compileFlowPlan } from './flow3/graph.js';
 import { gitRepo, tempDir } from './test-helpers.js';
 
@@ -219,6 +219,7 @@ test('T1b Flow 3: kill between a clean merge --no-commit and commit', async () =
   const mergeHeadAtPause = git(integration!, ['rev-parse', '--verify', 'MERGE_HEAD']);
   const statusAtPause = git(integration!, ['status', '--porcelain']).stdout.trim();
   const unmergedAtPause = git(integration!, ['ls-files', '-u']).stdout.trim();
+  const candidateAtPause = loadRun(file).tasks.a.nodeState?.candidate?.commit ?? null;
   const workBefore = workStarts(dir);
   killOnly(first.child.pid!);
   await first.exited;
@@ -237,6 +238,7 @@ test('T1b Flow 3: kill between a clean merge --no-commit and commit', async () =
     mergeHeadAfterKill: mergeHeadAfterKill.code === 0,
     mergeHeadAtResumeStart: startup.endsWith('true'),
     indexAtPause: { status: statusAtPause, unmerged: unmergedAtPause },
+    candidateAtPause,
     workBeforeResume: workBefore,
     workAfterResume: workStarts(dir),
     reimplemented: workStarts(dir) > workBefore,
@@ -245,6 +247,53 @@ test('T1b Flow 3: kill between a clean merge --no-commit and commit', async () =
     attemptsAfterResume: Object.fromEntries(Object.values(after.tasks).map((task) => [task.id, task.attempts])),
     merges,
   });
+  assert.equal(result?.flow3?.passed, true, 'a clean interrupted merge must be completed on resume');
+  assert.deepEqual(result?.completed, ['a']);
+  assert.equal(workStarts(dir), workBefore, 'clean-merge recovery must not reimplement');
+  assert.equal(after.tasks.a.attempts, 1, 'clean-merge recovery must not consume an attempt');
+  assert.ok(merges.length === 1, 'the saved candidate must be integrated exactly once');
+  const mergeCommit = merges[0]?.split('\t')[1];
+  const parents = git(repo, ['rev-list', '--parents', '-n', '1', mergeCommit]).stdout.trim().split(/\s+/).slice(1);
+  assert.ok(candidateAtPause && parents.includes(candidateAtPause), 'the merge commit must have the saved candidate as a parent');
+});
+
+test('T1b safeguard: unexpected mid-merge edits are preserved, aborted, and re-landed', async () => {
+  const dir = tempDir();
+  const { repo, file, run } = flowRun([
+    { id: 'a', goal: 'a', depends_on: [], touches: ['a.txt'], creates: [], relies_on: [], cmd: 'work-a', verify: 'verify-a' },
+  ], { concurrency: 1 });
+  const release = join(dir, 'release');
+  const first = startHarness({
+    repo, file, mode: 'flow3', concurrency: 1, logDir: dir,
+    pauseStage: 'flow3-clean-merge', pauseRelease: release, workMs: 10, checkMs: 10,
+  });
+  await first.waitFor('DAG_TEST_PAUSE flow3-clean-merge', 90_000);
+  const integration = integrationPath(repo, run.id);
+  assert.ok(integration);
+  writeFileSync(join(integration!, 'a.txt'), 'unexpected work\n');
+  const workBefore = workStarts(dir);
+  killOnly(first.child.pid!);
+  await first.exited;
+  const second = startHarness({ repo, file, mode: 'flow3', concurrency: 1, logDir: dir, workMs: 10, checkMs: 10 });
+  const line = await second.waitFor('HARNESS_RESULT', 120_000);
+  await second.exited;
+  const result = JSON.parse(line.slice('HARNESS_RESULT '.length));
+  const salvageDir = join(runPaths(file).dir, 'salvage');
+  const patches = existsSync(salvageDir) ? readdirSync(salvageDir).filter((name) => name.endsWith('.worktree.patch')) : [];
+  const preserved = patches.map((name) => readFileSync(join(salvageDir, name), 'utf8')).join('\n');
+  observe('t1b-unexpected-merge-work', {
+    runId: run.id,
+    passed: result?.flow3?.passed ?? null,
+    completed: result?.completed ?? [],
+    attempts: result?.flow3?.passed ? loadRun(file).tasks.a.attempts : null,
+    workBeforeResume: workBefore,
+    workAfterResume: workStarts(dir),
+    patches,
+    preservedUnexpectedWork: /unexpected work/.test(preserved),
+  });
+  assert.equal(result?.flow3?.passed, true, 'unexpected work must not block the saved candidate');
+  assert.equal(workStarts(dir), workBefore, 'safeguard recovery must not reimplement');
+  assert.ok(/unexpected work/.test(preserved), 'unexpected work must be preserved before abort');
 });
 
 test('T1c Flow 3: conflict with no conflictCommand, kill mid-conflict, resume', async () => {
