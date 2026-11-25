@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
+import { testPause } from './test-pause.js';
 
 // Worktree isolation: one integration branch per run, one worktree per task
 // branched from it, merged back on success. A downstream task sees its
@@ -349,6 +350,61 @@ export function createTaskWorktree(
 function worktreeUsesBranch(repoDir: string, branch: string): boolean {
   const ref = `branch refs/heads/${branch}`;
   return git(repoDir, ['worktree', 'list', '--porcelain']).stdout.split('\n').some((line) => line === ref);
+}
+
+export interface ReconcileWorktreesResult {
+  removed: string[];
+  salvaged: { path: string; commit: string; ref: string }[];
+  branches: string[];
+  preserved: string[];
+}
+
+/**
+ * Reconcile worktrees and working branches left behind by a dead run. Worktree
+ * commits are pinned to `refs/dag-salvage/*` before removal, so uncommitted
+ * work is never discarded. Paths listed in `protect` are left for an existing
+ * saved-recovery route. Idempotent: a second call finds nothing to do.
+ */
+export async function reconcileRunWorktrees(
+  repoDir: string,
+  runId: string,
+  options: { protect?: Set<string>; excludes?: string[]; message?: string } = {},
+): Promise<ReconcileWorktreesResult> {
+  const root = worktreeRoot(repoDir, runId);
+  const protect = new Set([...(options.protect ?? [])].map((path) => resolve(path).toLowerCase()));
+  const result: ReconcileWorktreesResult = { removed: [], salvaged: [], branches: [], preserved: [] };
+  const listed = git(repoDir, ['worktree', 'list', '--porcelain']);
+  if (listed.code !== 0) return result;
+  const records = listed.stdout.split(/\r?\n\r?\n/).filter(Boolean);
+  for (const record of records) {
+    const lines = record.split(/\r?\n/);
+    const path = lines.find((line) => line.startsWith('worktree '))?.slice('worktree '.length);
+    const branch = lines.find((line) => line.startsWith('branch '))?.slice('branch '.length) ?? null;
+    if (!path || samePath(path, repoDir)) continue;
+    if (branch === `refs/heads/dag/${runId}`) continue;
+    const inside = relative(root, path);
+    if (!inside || inside.startsWith('..') || !samePath(resolve(root, inside), path)) continue;
+    if (protect.has(resolve(path).toLowerCase())) { result.preserved.push(path); continue; }
+    try {
+      const saved = commitAll(path, options.message ?? `dag: interrupted work recovered from ${runId}`, options.excludes ?? []);
+      if (saved.commit) {
+        const ref = `refs/dag-salvage/${runId}-recovery-${saved.commit.slice(0, 12)}`;
+        const pinned = git(repoDir, ['update-ref', ref, saved.commit]);
+        if (pinned.code === 0) result.salvaged.push({ path, commit: saved.commit, ref });
+      }
+    } catch {
+      // A damaged worktree still gets removed; the branch keeps its commit.
+    }
+    await testPause('reconcile-after-salvage');
+    removeWorktree(repoDir, path);
+    if (!existsSync(path)) result.removed.push(path);
+    if (branch && branch.startsWith(`refs/heads/dag-task/${runId}-`) && !worktreeUsesBranch(repoDir, branch.slice('refs/heads/'.length))) {
+      const deleted = git(repoDir, ['branch', '-D', branch.slice('refs/heads/'.length)]);
+      if (deleted.code === 0) result.branches.push(branch);
+    }
+  }
+  git(repoDir, ['worktree', 'prune']);
+  return result;
 }
 
 /**

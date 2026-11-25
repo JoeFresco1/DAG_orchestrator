@@ -94,6 +94,7 @@ usage: dag <cmd> [flags]
                                restore a damaged sidecar from a matching checkpoint and verified history
   skip-blocked                 mark blocked/gated tasks skipped so the run converges
   kill-orphans                 kill process trees left behind by a crash
+                               (resume already reaps recorded pids by default)
   heartbeat --id ID            keep-alive for workers that don't stream stdout
   log [-n 40]                  event log (full history)
   logs --id ID [--attempt N]   per-attempt stdout/stderr
@@ -113,7 +114,7 @@ usage: dag <cmd> [flags]
   run --file F [--concurrency N] [--only a,b] [--retries N] [--timeout SEC]
       [--profile flow3|lean]    explicitly upgrade a stopped historical run
       [--silence SEC] [--max-hours H] [--on-dep-failure block|skip]
-      [--gates wait|skip] [--worktree none|task] [--kill-orphans] [--dry-run]
+      [--gates wait|skip] [--worktree none|task] [--kill-orphans] [--keep-orphans] [--dry-run]
       [--force]
 
 Every command accepts --file, --force (override a foreign lock), and --json.

@@ -26,6 +26,7 @@ import {
   isDirty,
   isGitRepo,
   mergeIntoIntegration,
+  reconcileRunWorktrees,
   removeWorktree,
   snapshotExcludes,
   worktreeRoot,
@@ -54,6 +55,7 @@ import {
   attemptLogPath,
   atomicWriteJson,
   heartbeatPath,
+  killOrphans,
   lockHeldBy,
   logEvent,
   recoverInterrupted,
@@ -470,6 +472,8 @@ export interface RunnerOptions {
   logCapBytes?: number;
   stopGraceMs?: number;
   persistThrottleMs?: number;
+  /** Reap pids recorded by a dead run on resume. Default true; false is opt-out. */
+  killOrphansOnResume?: boolean;
   // Run file path; enables per-attempt log files and sets the default cwd.
   file?: string;
   // Working directory for spawned commands. Defaults to the run file's dir.
@@ -705,6 +709,11 @@ export class DagRunner {
     this.stopGate.catch(() => undefined);
 
     this.recovery = recoverInterrupted(this.state);
+    if (this.opts.killOrphansOnResume !== false && this.recovery.orphanPids.length > 0 &&
+        (!this.opts.file || lockHeldBy(this.opts.file))) {
+      const killed = killOrphans(this.state, this.recovery.orphanPids);
+      this.log('note', null, `reaped ${killed.filter((item) => item.killed).length}/${killed.length} orphan process(es) from the interrupted run`);
+    }
     if (this.opts.quotaRecovery) {
       try {
         if (!this.opts.file || this.opts.controllerManaged || this.state.settings.executionProfile !== 'lean' || this.opts.verificationRecovery)
@@ -2292,6 +2301,13 @@ export class DagRunner {
       this.repoDir = repoDir;
       this.integration = { path: integration.path, branch: integration.branch };
       this.integrationBase = integration.base;
+      const reconciled = await reconcileRunWorktrees(repoDir, this.state.id, {
+        excludes: ['node_modules', '.venv'],
+        message: `dag: interrupted work recovered from ${this.state.id}`,
+      });
+      if (reconciled.removed.length || reconciled.salvaged.length) {
+        this.log('note', null, `reconciled ${reconciled.removed.length} interrupted worktree(s); salvaged ${reconciled.salvaged.length} uncommitted worktree(s)`);
+      }
       if (this.state.settings.executionProfile === 'lean' && !this.opts.controllerManaged) {
         for (const task of Object.values(this.state.tasks)) {
           if (task.status === 'completed' || !task.integrationReceipt || task.attempts < 1) continue;

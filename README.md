@@ -225,6 +225,8 @@ dag retry --id task_ab12cd34 --cascade  # retry a failure and its affected subtr
 dag retry-failed --cascade          # retry every failed branch
 dag resume                          # requeue work interrupted by a crash
 dag kill-orphans                    # reap processes left by a dead runner
+                                     # (resume reaps its own recorded pids by default;
+                                     #  pass --keep-orphans to opt out)
 dag skip-blocked                    # deliberately converge past blocked work
 ```
 

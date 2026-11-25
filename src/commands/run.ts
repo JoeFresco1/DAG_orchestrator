@@ -58,6 +58,7 @@ function buildRunner(
   return new DagRunner(run, {
     file,
     ...extras,
+    killOrphansOnResume: extras.killOrphansOnResume ?? !has(argv, 'keep-orphans'),
     persist: (state) => saveRun(state, file),
     onEvent: (ev) => {
       const where = ev.taskId ? `${ev.taskId} ` : '';
@@ -176,10 +177,10 @@ export async function runCmd(argv: string[]): Promise<void> {
     console.log(`skipping ${manual.length} manual task(s) without cmd: ${manual.join(', ')}`);
   }
   if (has(argv, 'kill-orphans')) {
-    // Recover first: only then do the crashed run's tasks carry the pids we
-    // are about to kill (and the runner's own recovery pass is idempotent).
-    recoverInterrupted(run);
-    const killed = killOrphans(run);
+    // Recover first: only then are the crashed run's pids known (the runner's
+    // own default-on recovery pass is idempotent).
+    const recovery = recoverInterrupted(run);
+    const killed = killOrphans(run, recovery.orphanPids);
     const n = killed.filter((k) => k.killed).length;
     if (n > 0) console.log(`killed ${n} orphan process(es)`);
   }
@@ -242,7 +243,7 @@ export function resumeCmd(argv: string[]): void {
   const recovery = recoverInterrupted(run);
   saveRun(run, file);
   if (has(argv, 'kill-orphans')) {
-    const killed = killOrphans(run);
+    const killed = killOrphans(run, recovery.orphanPids);
     saveRun(run, file);
     console.log(`killed ${killed.filter((k) => k.killed).length} orphan process(es)`);
   }

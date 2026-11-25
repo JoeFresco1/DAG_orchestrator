@@ -2,8 +2,8 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlin
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { addTask, acquireLock, attemptLogPath, atomicWriteJson, heartbeatPath, lockHeldBy, logEvent, recoverInterrupted, runPaths, skipBlocked, skipGated } from '../store.js';
-import { commitAll, createTaskWorktree, ensureIntegrationWorktree, git, isGitRepo, removeWorktree, snapshotCommit, snapshotExcludes } from '../git-worktree.js';
+import { addTask, acquireLock, attemptLogPath, atomicWriteJson, heartbeatPath, killOrphans, lockHeldBy, logEvent, recoverInterrupted, runPaths, skipBlocked, skipGated } from '../store.js';
+import { commitAll, createTaskWorktree, ensureIntegrationWorktree, git, isGitRepo, reconcileRunWorktrees, removeWorktree, snapshotCommit, snapshotExcludes } from '../git-worktree.js';
 import { depsMet, describeDeps, gateBlocks, transitiveDepSet } from '../graph.js';
 import { planAttempt } from '../harness-chain.js';
 import { findHarness, inferHarnessForCmd } from '../harnesses.js';
@@ -175,8 +175,27 @@ export class FlowRunner {
       this.reopenProducers(this.required());
       for (const id of this.scope) if (!this.state.tasks[id].node) throw Error(`${id}: Flow 3.0 needs goal, touches, creates, relies_on and one verify command (dag edit --verify ...)`);
       this.recovery = recoverInterrupted(this.state);
+      if (this.opts.killOrphansOnResume !== false && this.recovery.orphanPids.length > 0 &&
+          (!file || lockHeldBy(file))) {
+        const killed = killOrphans(this.state, this.recovery.orphanPids);
+        this.event('note', null, `reaped ${killed.filter((item) => item.killed).length}/${killed.length} orphan process(es) from the interrupted run`);
+      }
       if (!isGitRepo(this.repo)) throw Error('Flow 3.0 requires a Git repository for its worker pool and integration branch');
       this.integration = ensureIntegrationWorktree(this.repo, this.state.id, undefined, file ? snapshotExcludes(file, this.repo) : undefined);
+      const protectedWorktrees = new Set<string>();
+      for (const task of Object.values(this.state.tasks)) {
+        const state = task.nodeState;
+        if (state?.quotaCapture?.path) protectedWorktrees.add(state.quotaCapture.path);
+        if (state?.worker && state.repairBaseline) protectedWorktrees.add(state.worker);
+      }
+      const reconciled = await reconcileRunWorktrees(this.repo, this.state.id, {
+        protect: protectedWorktrees,
+        excludes: this.settings.cachePaths ?? ['node_modules', '.venv'],
+        message: `dag: interrupted Flow 3 work recovered from ${this.state.id}`,
+      });
+      if (reconciled.removed.length || reconciled.salvaged.length) {
+        this.event('note', null, `reconciled ${reconciled.removed.length} interrupted worktree(s); salvaged ${reconciled.salvaged.length} uncommitted worktree(s)`);
+      }
       this.warmCaches(this.integration.path);
       this.state.flowState.integrationBase ??= git(this.integration.path, ['rev-parse', 'HEAD']).stdout;
       for (const task of this.correctedTasks()) this.assertVerificationCorrection(task, this.integration.path);
