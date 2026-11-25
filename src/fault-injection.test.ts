@@ -1,0 +1,724 @@
+// Observed-behavior fault injection. These tests do not assert that the
+// orchestrator is correct; they record what it actually does after a hard
+// crash, undeclared file overlap, and a concurrency-limited critical path.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DagRunner, type Executor } from './runner.js';
+import { git } from './git-worktree.js';
+import { addTask, loadRun, newRun, saveRun } from './store.js';
+import { compileFlowPlan } from './flow3/graph.js';
+import { gitRepo, tempDir } from './test-helpers.js';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const OUT = join(ROOT, 'output', 'fault-injection');
+mkdirSync(OUT, { recursive: true });
+
+function observe(name: string, value: unknown): void {
+  writeFileSync(join(OUT, `${name}.json`), JSON.stringify(value, null, 2));
+  console.log(`OBSERVED ${name} ${JSON.stringify(value)}`);
+}
+
+interface WorktreeRecord { path: string; branch: string | null }
+function worktrees(repo: string): WorktreeRecord[] {
+  const listed = git(repo, ['worktree', 'list', '--porcelain']);
+  return listed.stdout.split(/\r?\n\r?\n/).filter(Boolean).map((record) => {
+    const lines = record.split(/\r?\n/);
+    const path = lines.find((line) => line.startsWith('worktree '))?.slice('worktree '.length) ?? '';
+    const branch = lines.find((line) => line.startsWith('branch '))?.slice('branch '.length) ?? null;
+    return { path, branch };
+  });
+}
+function integrationPath(repo: string, runId: string): string | null {
+  return worktrees(repo).find((entry) => entry.branch === `refs/heads/dag/${runId}`)?.path ?? null;
+}
+function alive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+function killOnly(pid: number): void {
+  if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(pid), '/F'], { windowsHide: true });
+  else process.kill(pid, 'SIGKILL');
+}
+function killTree(pid: number): void {
+  if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true });
+  else { try { process.kill(-pid, 'SIGKILL'); } catch { process.kill(pid, 'SIGKILL'); } }
+}
+function cleanupWorkers(dir: string): void {
+  if (!existsSync(dir)) return;
+  for (const name of readdirSync(dir)) {
+    if (!name.startsWith('pid-')) continue;
+    const pid = Number(readFileSync(join(dir, name), 'utf8').trim());
+    if (Number.isFinite(pid) && alive(pid)) killTree(pid);
+  }
+}
+
+interface Harness {
+  child: ChildProcess;
+  lines: string[];
+  waitFor: (needle: string, timeoutMs?: number) => Promise<string>;
+  exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+}
+function startHarness(config: Record<string, unknown>): Harness {
+  const configFile = join(String(config.logDir), `config-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
+  writeFileSync(configFile, JSON.stringify(config));
+  const child = spawn(process.execPath, [join(ROOT, 'scripts', 'fault-harness.mjs'), configFile], {
+    cwd: ROOT, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const lines: string[] = [];
+  let cursor = 0;
+  let closed = false;
+  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((done) => {
+    child.on('exit', (code, signal) => { closed = true; done({ code, signal }); });
+  });
+  const consume = (chunk: Buffer): void => {
+    for (const line of chunk.toString().split(/\r?\n/)) if (line.trim()) lines.push(line);
+  };
+  child.stdout?.on('data', consume);
+  child.stderr?.on('data', (chunk: Buffer) => consume(Buffer.from(`[stderr] ${chunk.toString()}`)));
+  const waitFor = (needle: string, timeoutMs = 90_000): Promise<string> => new Promise((done, fail) => {
+    let poll: NodeJS.Timeout;
+    const timer = setTimeout(() => {
+      clearInterval(poll);
+      fail(new Error(`timeout waiting for ${needle}\n${lines.join('\n')}`));
+    }, timeoutMs);
+    const check = (): boolean => {
+      const index = lines.findIndex((line, i) => i >= cursor && line.includes(needle));
+      if (index < 0) { if (closed) { clearInterval(poll); clearTimeout(timer); fail(new Error(`harness exited before ${needle}\n${lines.join('\n')}`)); } return false; }
+      cursor = index + 1; clearInterval(poll); clearTimeout(timer); done(lines[index]); return true;
+    };
+    poll = setInterval(check, 15);
+    check();
+  });
+  return { child, lines, waitFor, exited };
+}
+
+function executorLog(logDir: string): Array<{ event: string; task: string; cmd?: string }> {
+  const file = join(logDir, 'executor.jsonl');
+  if (!existsSync(file)) return [];
+  return readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+}
+function workStarts(logDir: string): number {
+  return executorLog(logDir).filter((entry) => entry.event === 'start' && (entry.cmd ?? '').startsWith('work-')).length;
+}
+
+function flowRun(nodes: unknown[], settings: Record<string, unknown> = {}) {
+  const repo = gitRepo();
+  const file = join(repo, 'dag.run.json');
+  const { concurrency, ...flowSettings } = settings;
+  const { run } = compileFlowPlan({ version: 3, title: 'fault', nodes, settings: {
+    waveChecks: ['wave'], finalChecks: ['full'], repairRounds: 0, ...flowSettings,
+  } });
+  if (typeof concurrency === 'number') run.settings.concurrency = concurrency;
+  saveRun(run, file);
+  return { repo, file, run };
+}
+
+// ---------------------------------------------------------------------------
+// T1: crash inside the Flow 3 land path, between merge --no-commit and commit.
+// ---------------------------------------------------------------------------
+test('T1 Flow 3 hard crash with MERGE_HEAD present: resume re-lands saved candidate', async () => {
+  const dir = tempDir();
+  const { repo, file, run } = flowRun([
+    { id: 'a', goal: 'a', depends_on: [], touches: ['a.txt'], creates: [], relies_on: [], cmd: 'work-a', verify: 'verify-a' },
+    { id: 'b', goal: 'b', depends_on: [], touches: ['b.txt'], creates: [], relies_on: [], cmd: 'work-b', verify: 'verify-b' },
+  ], { conflictCommand: 'resolve', concurrency: 2 });
+  const config = {
+    repo, file, mode: 'flow3', concurrency: 2, logDir: dir,
+    resolveFlag: join(dir, 'resolve-ok'), conflictFile: 'shared.txt', sharedFile: 'shared.txt',
+    workMs: 10, checkMs: 10,
+  };
+
+  const first = startHarness(config);
+  await first.waitFor('RESOLVER_ENTERED', 90_000);
+  const integration = integrationPath(repo, run.id);
+  assert.ok(integration, 'integration worktree is registered');
+  const mergeHeadAtPause = git(integration!, ['rev-parse', '--verify', 'MERGE_HEAD']);
+  assert.equal(mergeHeadAtPause.code, 0, `MERGE_HEAD must exist inside the pause window: ${mergeHeadAtPause.stderr}`);
+  const candidatePath = integration!;
+
+  const pausedState = loadRun(file);
+  const statusAtPause = Object.fromEntries(Object.values(pausedState.tasks).map((task) => [task.id, task.status]));
+  const savedCandidates = Object.fromEntries(Object.values(pausedState.tasks).map((task) => [task.id, task.nodeState?.candidate?.commit ?? null]));
+  const workBeforeResume = workStarts(dir);
+
+  killOnly(first.child.pid!);
+  const firstExit = await first.exited;
+  const mergeHeadAfterKill = git(candidatePath, ['rev-parse', '--verify', 'MERGE_HEAD']);
+  const integrationStillRegistered = integrationPath(repo, run.id);
+  const salvaged = worktrees(repo).map((entry) => entry.path);
+
+  writeFileSync(config.resolveFlag, 'resolved');
+
+  const second = startHarness({ ...config, probeIntegration: candidatePath });
+  const startupMergeHead = await second.waitFor('STARTUP_MERGE_HEAD', 30_000);
+  const resultLine = await second.waitFor('HARNESS_RESULT', 120_000);
+  await second.exited;
+  const result = JSON.parse(resultLine.slice('HARNESS_RESULT '.length));
+  const after = loadRun(file);
+  const workAfterResume = workStarts(dir);
+  const resolveCalls = executorLog(dir).filter((entry) => entry.event === 'start' && entry.cmd === 'resolve').length;
+  const mergeCommits = git(repo, ['log', '--all', '--grep', '^dag: integrate', '--format=%s%x09%H']).stdout.split(/\r?\n/).filter(Boolean);
+  const mergeDetails = mergeCommits.map((line) => {
+    const [subject, commit] = line.split('\t');
+    const parents = git(repo, ['rev-list', '--parents', '-n', '1', commit]).stdout.trim().split(/\s+/).slice(1);
+    return { subject, commit, parents };
+  });
+  const candidateBranches = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/dag-node/']).stdout.split(/\r?\n/).filter(Boolean);
+
+  observe('t1-flow3-land-crash', {
+    runId: run.id,
+    logDir: dir,
+    firstExit,
+    mergeHeadAtPause: mergeHeadAtPause.code === 0,
+    mergeHeadAfterKill: mergeHeadAfterKill.code === 0,
+    mergeHeadAtResumeStart: startupMergeHead.split(' ').at(-1) === 'true',
+    integrationStillRegisteredAfterKill: Boolean(integrationStillRegistered),
+    worktreesAfterKill: salvaged,
+    statusAtPause,
+    savedCandidates,
+    workBeforeResume,
+    workAfterResume,
+    resolveCalls,
+    reimplemented: workAfterResume > workBeforeResume,
+    resumed: {
+      passed: result?.flow3?.passed ?? null,
+      acceptanceStatus: result?.flow3?.acceptanceStatus ?? null,
+      completed: result?.completed ?? [],
+      failed: result?.failed ?? [],
+      unfinished: result?.unfinished ?? [],
+      issues: result?.flow3?.issues ?? [],
+      interrupted: result?.interrupted ?? null,
+    },
+    taskStatusAfterResume: Object.fromEntries(Object.values(after.tasks).map((task) => [task.id, task.status])),
+    taskAttemptsAfterResume: Object.fromEntries(Object.values(after.tasks).map((task) => [task.id, task.attempts])),
+    mergeCommits,
+    mergeDetails,
+    candidateBranches,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T1b/T1c/T1d: narrower crash windows and the no-resolver conflict path.
+// ---------------------------------------------------------------------------
+test('T1b Flow 3: kill between a clean merge --no-commit and commit', async () => {
+  const dir = tempDir();
+  const { repo, file, run } = flowRun([
+    { id: 'a', goal: 'a', depends_on: [], touches: ['a.txt'], creates: [], relies_on: [], cmd: 'work-a', verify: 'verify-a' },
+  ], { concurrency: 1 });
+  const release = join(dir, 'release');
+  const first = startHarness({
+    repo, file, mode: 'flow3', concurrency: 1, logDir: dir,
+    pauseStage: 'flow3-clean-merge', pauseRelease: release, workMs: 10, checkMs: 10,
+  });
+  await first.waitFor('DAG_TEST_PAUSE flow3-clean-merge', 90_000);
+  const integration = integrationPath(repo, run.id);
+  assert.ok(integration, 'integration worktree is registered');
+  const mergeHeadAtPause = git(integration!, ['rev-parse', '--verify', 'MERGE_HEAD']);
+  const statusAtPause = git(integration!, ['status', '--porcelain']).stdout.trim();
+  const unmergedAtPause = git(integration!, ['ls-files', '-u']).stdout.trim();
+  const workBefore = workStarts(dir);
+  killOnly(first.child.pid!);
+  await first.exited;
+  const mergeHeadAfterKill = git(integration!, ['rev-parse', '--verify', 'MERGE_HEAD']);
+
+  const second = startHarness({ repo, file, mode: 'flow3', concurrency: 1, logDir: dir, probeIntegration: integration, workMs: 10, checkMs: 10 });
+  const startup = await second.waitFor('STARTUP_MERGE_HEAD', 30_000);
+  const resultLine = await second.waitFor('HARNESS_RESULT', 120_000);
+  await second.exited;
+  const result = JSON.parse(resultLine.slice('HARNESS_RESULT '.length));
+  const after = loadRun(file);
+  const merges = git(repo, ['log', '--all', '--grep', '^dag: integrate', '--format=%s%x09%H']).stdout.split(/\r?\n/).filter(Boolean);
+  observe('t1b-flow3-clean-merge-crash', {
+    runId: run.id,
+    mergeHeadAtPause: mergeHeadAtPause.code === 0,
+    mergeHeadAfterKill: mergeHeadAfterKill.code === 0,
+    mergeHeadAtResumeStart: startup.endsWith('true'),
+    indexAtPause: { status: statusAtPause, unmerged: unmergedAtPause },
+    workBeforeResume: workBefore,
+    workAfterResume: workStarts(dir),
+    reimplemented: workStarts(dir) > workBefore,
+    resume: { passed: result?.flow3?.passed ?? null, completed: result?.completed ?? [], failed: result?.failed ?? [], unfinished: result?.unfinished ?? [], issues: result?.flow3?.issues ?? [] },
+    taskStatusAfterResume: Object.fromEntries(Object.values(after.tasks).map((task) => [task.id, task.status])),
+    attemptsAfterResume: Object.fromEntries(Object.values(after.tasks).map((task) => [task.id, task.attempts])),
+    merges,
+  });
+});
+
+test('T1c Flow 3: conflict with no conflictCommand, kill mid-conflict, resume', async () => {
+  const dir = tempDir();
+  const { repo, file, run } = flowRun([
+    { id: 'a', goal: 'a', depends_on: [], touches: ['a.txt'], creates: [], relies_on: [], cmd: 'work-a', verify: 'verify-a' },
+    { id: 'b', goal: 'b', depends_on: [], touches: ['b.txt'], creates: [], relies_on: [], cmd: 'work-b', verify: 'verify-b' },
+  ], { concurrency: 2 });
+  const release = join(dir, 'release');
+  const first = startHarness({
+    repo, file, mode: 'flow3', concurrency: 2, logDir: dir,
+    pauseStage: 'flow3-conflict', pauseRelease: release, sharedFile: 'shared.txt', workMs: 20, checkMs: 10,
+  });
+  await first.waitFor('DAG_TEST_PAUSE flow3-conflict', 90_000);
+  const integration = integrationPath(repo, run.id);
+  assert.ok(integration, 'integration worktree is registered');
+  const mergeHeadAtPause = git(integration!, ['rev-parse', '--verify', 'MERGE_HEAD']);
+  const unmergedAtPause = git(integration!, ['ls-files', '-u']).stdout.trim();
+  killOnly(first.child.pid!);
+  await first.exited;
+  const paused = loadRun(file);
+  const workBefore = workStarts(dir);
+
+  const second = startHarness({ repo, file, mode: 'flow3', concurrency: 2, logDir: dir, probeIntegration: integration, sharedFile: 'shared.txt', workMs: 20, checkMs: 10 });
+  const startup = await second.waitFor('STARTUP_MERGE_HEAD', 30_000);
+  const resultLine = await second.waitFor('HARNESS_RESULT', 120_000);
+  await second.exited;
+  const result = JSON.parse(resultLine.slice('HARNESS_RESULT '.length));
+  const after = loadRun(file);
+  observe('t1c-flow3-no-resolver-crash', {
+    runId: run.id,
+    mergeHeadAtPause: mergeHeadAtPause.code === 0,
+    mergeHeadAtResumeStart: startup.endsWith('true'),
+    unmergedAtPause,
+    statusAtPause: Object.fromEntries(Object.values(paused.tasks).map((task) => [task.id, task.status])),
+    workBeforeResume: workBefore,
+    workAfterResume: workStarts(dir),
+    reimplemented: workStarts(dir) > workBefore,
+    resume: { passed: result?.flow3?.passed ?? null, completed: result?.completed ?? [], failed: result?.failed ?? [], unfinished: result?.unfinished ?? [], issues: result?.flow3?.issues ?? [] },
+    taskStatusAfterResume: Object.fromEntries(Object.values(after.tasks).map((task) => [task.id, task.status])),
+    attemptsAfterResume: Object.fromEntries(Object.values(after.tasks).map((task) => [task.id, task.attempts])),
+  });
+});
+
+test('T1d lean: kill between intent receipt and published receipt', async () => {
+  const dir = tempDir();
+  const { repo, file, run } = flowRun([
+    { id: 'a', goal: 'a', depends_on: [], touches: ['a.txt'], creates: [], relies_on: [], cmd: 'work-a', verify: 'verify-a' },
+  ], { concurrency: 1 });
+  run.settings.executionProfile = 'lean';
+  saveRun(run, file);
+  const release = join(dir, 'release');
+  const first = startHarness({
+    repo, file, mode: 'classic', profile: 'lean', concurrency: 1, logDir: dir,
+    pauseStage: 'lean-intent', pauseRelease: release, workMs: 10, checkMs: 10,
+  });
+  await first.waitFor('DAG_TEST_PAUSE lean-intent', 90_000);
+  const paused = loadRun(file);
+  const task = Object.values(paused.tasks)[0];
+  const receiptFile = task.integrationReceipt;
+  assert.ok(receiptFile && existsSync(receiptFile), 'intent receipt must exist at the pause');
+  const receiptAtPause = JSON.parse(readFileSync(receiptFile!, 'utf8'));
+  const workBefore = workStarts(dir);
+  const acceptedAtPause = git(repo, ['rev-parse', `dag/${run.id}`]).stdout.trim();
+  killOnly(first.child.pid!);
+  await first.exited;
+  const receiptAfterKill = existsSync(receiptFile!) ? JSON.parse(readFileSync(receiptFile!, 'utf8')) : null;
+
+  const second = startHarness({ repo, file, mode: 'classic', profile: 'lean', concurrency: 1, logDir: dir, workMs: 10, checkMs: 10 });
+  const resultLine = await second.waitFor('HARNESS_RESULT', 120_000);
+  await second.exited;
+  const result = JSON.parse(resultLine.slice('HARNESS_RESULT '.length));
+  const after = loadRun(file);
+  const receiptAfterResume = receiptFile && existsSync(receiptFile) ? JSON.parse(readFileSync(receiptFile, 'utf8')) : null;
+  observe('t1d-lean-intent-crash', {
+    runId: run.id,
+    receiptAtPause: { stage: receiptAtPause.stage, expectedHead: receiptAtPause.expectedHead, sourceCommit: receiptAtPause.sourceCommit, candidateCommit: receiptAtPause.candidateCommit },
+    receiptAfterKill: receiptAfterKill ? { stage: receiptAfterKill.stage } : null,
+    acceptedAtPause,
+    publishedAtPause: acceptedAtPause === receiptAtPause.candidateCommit,
+    workBeforeResume: workBefore,
+    workAfterResume: workStarts(dir),
+    reimplemented: workStarts(dir) > workBefore,
+    receiptAfterResume: receiptAfterResume ? { stage: receiptAfterResume.stage } : null,
+    resume: { completed: result?.completed ?? [], failed: result?.failed ?? [], unfinished: result?.unfinished ?? [], interrupted: result?.interrupted ?? null },
+    taskStatusAfterResume: Object.fromEntries(Object.values(after.tasks).map((task) => [task.id, task.status])),
+    attemptsAfterResume: Object.fromEntries(Object.values(after.tasks).map((task) => [task.id, task.attempts])),
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T3: undeclared overlap (both nodes edit shared.txt, neither declares it).
+// ---------------------------------------------------------------------------
+test('T3 Flow 3 undeclared overlap: parallel work, conflict at land, no redo', async () => {
+  const dir = tempDir();
+  const { repo, run } = flowRun([
+    { id: 'a', goal: 'a', depends_on: [], touches: ['a.txt'], creates: [], relies_on: [], cmd: 'work-a', verify: 'verify-a' },
+    { id: 'b', goal: 'b', depends_on: [], touches: ['b.txt'], creates: [], relies_on: [], cmd: 'work-b', verify: 'verify-b' },
+  ], { conflictCommand: 'resolve', concurrency: 2 });
+  const file = join(repo, 'dag.run.json');
+  const config = {
+    repo, file, mode: 'flow3', concurrency: 2, logDir: dir,
+    resolveFlag: join(dir, 'resolve-ok'), conflictFile: 'shared.txt', sharedFile: 'shared.txt',
+    workMs: 25, checkMs: 10,
+  };
+  writeFileSync(config.resolveFlag, 'resolved');
+  const h = startHarness(config);
+  const line = await h.waitFor('HARNESS_RESULT', 90_000);
+  await h.exited;
+  const result = JSON.parse(line.slice('HARNESS_RESULT '.length));
+  const log = executorLog(dir).filter((entry) => entry.event === 'start' && (entry.cmd ?? '').startsWith('work-'));
+  const observed = {
+    runId: run.id,
+    workStarts: log.map((entry) => ({ task: entry.task, cmd: entry.cmd, at: (entry as { at?: number }).at })),
+    parallel: log.length === 2 && Math.abs(((log[0] as { at?: number }).at ?? 0) - ((log[1] as { at?: number }).at ?? 0)) < 1000,
+    resolveInvocations: executorLog(dir).filter((entry) => entry.cmd === 'resolve' && entry.event === 'start').length,
+    passed: result?.flow3?.passed ?? null,
+    completed: result?.completed ?? [],
+    failed: result?.failed ?? [],
+    unfinished: result?.unfinished ?? [],
+    issues: result?.flow3?.issues ?? [],
+  };
+  observe('t3-flow3-overlap', observed);
+  assert.equal(observed.parallel, true, 'both nodes must start together for this test to be meaningful');
+});
+
+test('T3 Flow 3 undeclared overlap without conflictCommand: failed node, no reimplementation', async () => {
+  const dir = tempDir();
+  const { repo, file, run } = flowRun([
+    { id: 'a', goal: 'a', depends_on: [], touches: ['a.txt'], creates: [], relies_on: [], cmd: 'work-a', verify: 'verify-a' },
+    { id: 'b', goal: 'b', depends_on: [], touches: ['b.txt'], creates: [], relies_on: [], cmd: 'work-b', verify: 'verify-b' },
+  ], { concurrency: 2 });
+  const config = {
+    repo, file, mode: 'flow3', concurrency: 2, logDir: dir,
+    resolveFlag: join(dir, 'unused'), conflictFile: 'shared.txt', sharedFile: 'shared.txt', workMs: 25, checkMs: 10,
+  };
+  const h = startHarness(config);
+  const line = await h.waitFor('HARNESS_RESULT', 90_000);
+  await h.exited;
+  const result = JSON.parse(line.slice('HARNESS_RESULT '.length));
+  const saved = loadRun(file);
+  observe('t3-flow3-overlap-no-resolver', {
+    runId: run.id,
+    passed: result?.flow3?.passed ?? null,
+    completed: result?.completed ?? [],
+    failed: result?.failed ?? [],
+    unfinished: result?.unfinished ?? [],
+    issues: result?.flow3?.issues ?? [],
+    workStarts: workStarts(dir),
+    attempts: Object.fromEntries(Object.values(saved.tasks).map((task) => [task.id, task.attempts])),
+  });
+});
+
+test('T3 classic worktree task undeclared overlap: conflict is redone on the merged base', async () => {
+  const repo = gitRepo();
+  const run = newRun('classic-overlap');
+  const a = addTask(run, { title: 'a', spec: '', cmd: 'work-a' });
+  const b = addTask(run, { title: 'b', spec: '', cmd: 'work-b' });
+  run.settings.worktree = 'task';
+  run.settings.concurrency = 2;
+  run.settings.maxAttempts = 1;
+  const starts: Array<{ task: string; at: number; end?: number }> = [];
+  const executor: Executor = async (task, ctx, _cmd) => {
+    const entry: { task: string; at: number; end?: number } = { task: task.id, at: Date.now() };
+    starts.push(entry);
+    writeFileSync(join(ctx.cwd!, 'shared.txt'), `${task.id}\n`);
+    await new Promise((done) => setTimeout(done, 40));
+    entry.end = Date.now();
+    return { exitCode: 0, output: 'ok' };
+  };
+  const runner = new DagRunner(run, { cwd: repo, concurrency: 2, executor });
+  await runner.start();
+  const head = git(repo, ['rev-parse', `dag/${run.id}`]).stdout;
+  const shared = git(repo, ['show', `${head}:shared.txt`]).stdout.trim();
+  const firstStarts = [a.id, b.id].map((id) => starts.find((entry) => entry.task === id)).filter((entry): entry is { task: string; at: number; end?: number } => Boolean(entry));
+  observe('t3-classic-overlap', {
+    runId: run.id,
+    starts,
+    overlapInTime: firstStarts.length === 2 && firstStarts[0].end! > firstStarts[1].at && firstStarts[1].end! > firstStarts[0].at,
+    sharedAfter: shared,
+    tasks: [a.id, b.id].map((id) => ({
+      id, status: run.tasks[id].status, attempts: run.tasks[id].attempts,
+      mergeRetries: run.tasks[id].mergeRetries, result: run.tasks[id].result,
+    })),
+    summary: runner.result,
+  });
+  assert.equal(run.tasks[a.id].status, 'completed');
+  assert.equal(run.tasks[b.id].status, 'completed');
+});
+
+test('T3 lean undeclared overlap: verified-candidate path detects conflict and redoes once', async () => {
+  const repo = gitRepo();
+  const run = newRun('lean-overlap');
+  const a = addTask(run, { title: 'a', spec: '', cmd: 'work-a' });
+  const b = addTask(run, { title: 'b', spec: '', cmd: 'work-b' });
+  run.settings.worktree = 'task';
+  run.settings.executionProfile = 'lean';
+  run.settings.concurrency = 2;
+  run.settings.maxAttempts = 1;
+  const starts: Array<{ task: string; at: number; end?: number }> = [];
+  const executor: Executor = async (task, ctx, _cmd) => {
+    const entry: { task: string; at: number; end?: number } = { task: task.id, at: Date.now() };
+    starts.push(entry);
+    writeFileSync(join(ctx.cwd!, 'shared.txt'), `${task.id}\n`);
+    await new Promise((done) => setTimeout(done, 40));
+    entry.end = Date.now();
+    return { exitCode: 0, output: 'ok' };
+  };
+  const runner = new DagRunner(run, { cwd: repo, concurrency: 2, executor });
+  await runner.start();
+  const head = git(repo, ['rev-parse', `dag/${run.id}`]).stdout;
+  const shared = git(repo, ['show', `${head}:shared.txt`]).stdout.trim();
+  observe('t3-lean-overlap', {
+    runId: run.id,
+    starts,
+    sharedAfter: shared,
+    tasks: [a.id, b.id].map((id) => ({
+      id, status: run.tasks[id].status, attempts: run.tasks[id].attempts,
+      mergeRetries: run.tasks[id].mergeRetries, result: run.tasks[id].result,
+    })),
+    summary: runner.result,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T3b: conflict-aware agent stub. On a redo it must see the conflict feedback
+// and append to the current shared file instead of blindly overwriting it.
+// ---------------------------------------------------------------------------
+async function t3b(profile: 'classic' | 'lean') {
+  const repo = gitRepo();
+  const run = newRun(`t3b-${profile}`);
+  const a = addTask(run, { title: 'a', spec: '', cmd: 'work-a' });
+  const b = addTask(run, { title: 'b', spec: '', cmd: 'work-b' });
+  run.settings.worktree = 'task';
+  run.settings.concurrency = 2;
+  run.settings.maxAttempts = 1;
+  if (profile === 'lean') run.settings.executionProfile = 'lean';
+  const attempts: Array<{ task: string; redo: boolean; feedback: string | null; prior: string }> = [];
+  const executor: Executor = async (task, ctx) => {
+    const target = join(ctx.cwd!, 'shared.txt');
+    const prior = existsSync(target) ? readFileSync(target, 'utf8') : '';
+    const redo = Boolean(ctx.lastRejection);
+    attempts.push({ task: task.id, redo, feedback: ctx.lastRejection ?? null, prior });
+    if (redo && prior.trim()) appendFileSync(target, `${task.id}\n`);
+    else writeFileSync(target, `${task.id}\n`);
+    await new Promise((done) => setTimeout(done, 40));
+    return { exitCode: 0, output: 'ok' };
+  };
+  const runner = new DagRunner(run, { cwd: repo, concurrency: 2, executor });
+  await runner.start();
+  const head = git(repo, ['rev-parse', `dag/${run.id}`]).stdout;
+  const shared = git(repo, ['show', `${head}:shared.txt`]).stdout.trim();
+  return {
+    profile,
+    runId: run.id,
+    attempts,
+    sharedAfter: shared,
+    bothWriters: [a.id, b.id].every((id) => shared.split(/\r?\n/).includes(id)),
+    tasks: [a.id, b.id].map((id) => ({
+      id, status: run.tasks[id].status, attempts: run.tasks[id].attempts,
+      mergeRetries: run.tasks[id].mergeRetries,
+    })),
+  };
+}
+
+test('T3b classic and lean: conflict feedback reaches the redo and both writers survive', async () => {
+  const classic = await t3b('classic');
+  const lean = await t3b('lean');
+  observe('t3b-conflict-aware-redo', { classic, lean });
+  assert.equal(classic.bothWriters, true, 'classic redo must keep both writers');
+  assert.equal(lean.bothWriters, true, 'lean redo must keep both writers');
+});
+
+// ---------------------------------------------------------------------------
+// T4: concurrency-limited ordering with one long chain and one short task.
+// ---------------------------------------------------------------------------
+test('T4 concurrency-limited critical path: author order decides whether the long chain starts first', async () => {
+  async function classic(shortFirst: boolean) {
+    const repo = gitRepo();
+    const run = newRun('classic-critical-path');
+    const ids = shortFirst ? ['S', 'L1', 'L2', 'L3'] : ['L1', 'L2', 'L3', 'S'];
+    const created: Record<string, ReturnType<typeof addTask>> = {};
+    for (const id of ids) created[id] = addTask(run, { title: id, spec: '', cmd: `work-${id}` });
+    created.L2.deps = [created.L1.id]; created.L3.deps = [created.L2.id];
+    run.settings.concurrency = 1;
+    const starts: Array<{ task: string; at: number }> = [];
+    const titles = new Map(Object.values(run.tasks).map((task) => [task.id, task.title]));
+    const executor: Executor = async (task) => {
+      starts.push({ task: task.id, at: Date.now() });
+      await new Promise((done) => setTimeout(done, 25));
+      return { exitCode: 0, output: 'ok' };
+    };
+    await new DagRunner(run, { cwd: repo, concurrency: 1, executor }).start();
+    return starts.map((entry) => titles.get(entry.task) ?? entry.task);
+  }
+  async function flow3(shortFirst: boolean) {
+    const dir = tempDir();
+    const order = shortFirst ? ['S', 'L1', 'L2', 'L3'] : ['L1', 'L2', 'L3', 'S'];
+    const nodes = order.map((id) => ({
+      id, goal: id, depends_on: id === 'L2' ? ['L1'] : id === 'L3' ? ['L2'] : [],
+      touches: [`${id}.txt`], creates: [], relies_on: [], cmd: `work-${id}`, verify: `verify-${id}`,
+    }));
+    const { repo, file } = flowRun(nodes, { concurrency: 1 });
+    const config = { repo, file, mode: 'flow3', concurrency: 1, logDir: dir, workMs: 25, checkMs: 10 };
+    const h = startHarness(config);
+    await h.waitFor('HARNESS_RESULT', 90_000);
+    await h.exited;
+    return executorLog(dir).filter((entry) => entry.event === 'start' && (entry.cmd ?? '').startsWith('work-')).map((entry) => entry.task);
+  }
+  const classicShortFirst = await classic(true);
+  const classicLongFirst = await classic(false);
+  const flowShortFirst = await flow3(true);
+  const flowLongFirst = await flow3(false);
+  observe('t4-critical-path', { classicShortFirst, classicLongFirst, flowShortFirst, flowLongFirst });
+});
+
+// ---------------------------------------------------------------------------
+// T2: hard crash with several workers active, then resume.
+// ---------------------------------------------------------------------------
+test('T2 Flow 3 hard crash with 4 active workers: leftover worktrees, refs, orphans', async () => {
+  const dir = tempDir();
+  const nodes = ['a', 'b', 'c', 'd'].map((id) => ({
+    id, goal: id, depends_on: [], touches: [`${id}.txt`], creates: [], relies_on: [], cmd: `work-${id}`, verify: `verify-${id}`,
+  }));
+  const { repo, file, run } = flowRun(nodes, { concurrency: 4 });
+  const config = {
+    repo, file, mode: 'flow3', concurrency: 4, logDir: dir, slow: true, sleepMs: 60_000,
+    fastFlag: join(dir, 'fast'), workMs: 10, checkMs: 10,
+  };
+  const first = startHarness(config);
+  const started: Array<{ task: string; pid: number }> = [];
+  for (let i = 0; i < 3; i++) {
+    const line = await first.waitFor('WORKER_STARTED', 60_000);
+    const [, task, pid] = line.split(/\s+/);
+    started.push({ task, pid: Number(pid) });
+  }
+  const beforeWorktrees = worktrees(repo).map((entry) => entry.path);
+  const beforeRefs = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/dag', 'refs/heads/dag-task', 'refs/heads/dag-node', 'refs/dag-salvage']).stdout.split(/\r?\n/).filter(Boolean);
+  killOnly(first.child.pid!);
+  await first.exited;
+  const aliveAfterKill = started.filter((entry) => alive(entry.pid));
+  const afterKillWorktrees = worktrees(repo).map((entry) => entry.path);
+  const existingAfterKill = afterKillWorktrees.filter((path) => existsSync(path));
+
+  writeFileSync(config.fastFlag, 'fast');
+  const second = startHarness(config);
+  const line = await second.waitFor('HARNESS_RESULT', 120_000);
+  await second.exited;
+  const result = JSON.parse(line.slice('HARNESS_RESULT '.length));
+  const afterResumeWorktrees = worktrees(repo).map((entry) => entry.path);
+  const afterResumeRefs = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/dag', 'refs/heads/dag-task', 'refs/heads/dag-node', 'refs/dag-salvage']).stdout.split(/\r?\n/).filter(Boolean);
+  const leftoverWorkerDirs = afterResumeWorktrees.filter((path) => /[\\/]worker-/.test(path));
+  observe('t2-flow3-crash', {
+    runId: run.id,
+    started,
+    aliveAfterKill,
+    beforeWorktrees,
+    afterKillWorktrees,
+    existingAfterKill,
+    afterResumeWorktrees,
+    leftoverWorkerDirs,
+    refsBefore: beforeRefs,
+    refsAfterResume: afterResumeRefs,
+    resume: {
+      passed: result?.flow3?.passed ?? null,
+      completed: result?.completed ?? [],
+      failed: result?.failed ?? [],
+      unfinished: result?.unfinished ?? [],
+      interrupted: result?.interrupted ?? null,
+      issues: result?.flow3?.issues ?? [],
+    },
+  });
+  // Clean up every deliberately detached worker so the suite cannot leak them.
+  cleanupWorkers(dir);
+});
+
+test('T2 classic worktree task hard crash with 4 active workers: resume reconciliation', async () => {
+  const dir = tempDir();
+  const repo = gitRepo();
+  const run = newRun('classic-crash');
+  for (const id of ['a', 'b', 'c', 'd']) addTask(run, { title: id, spec: '', cmd: `work-${id}` });
+  run.settings.worktree = 'task';
+  run.settings.concurrency = 4;
+  const config = {
+    repo, file: join(dir, 'run.json'), mode: 'classic', concurrency: 4, logDir: dir,
+    slow: true, sleepMs: 60_000, fastFlag: join(dir, 'fast'), workMs: 10, checkMs: 10,
+  };
+  saveRun(run, config.file);
+  const first = startHarness(config);
+  const started: Array<{ task: string; pid: number }> = [];
+  for (let i = 0; i < 3; i++) {
+    const line = await first.waitFor('WORKER_STARTED', 60_000);
+    const [, task, pid] = line.split(/\s+/);
+    started.push({ task, pid: Number(pid) });
+  }
+  const beforeWorktrees = worktrees(repo).map((entry) => entry.path);
+  const beforeRefs = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/dag', 'refs/heads/dag-task', 'refs/heads/dag-node']).stdout.split(/\r?\n/).filter(Boolean);
+  killOnly(first.child.pid!);
+  await first.exited;
+  const aliveAfterKill = started.filter((entry) => alive(entry.pid));
+  const afterKillWorktrees = worktrees(repo).map((entry) => entry.path);
+  writeFileSync(config.fastFlag, 'fast');
+  const second = startHarness(config);
+  const line = await second.waitFor('HARNESS_RESULT', 120_000);
+  await second.exited;
+  const result = JSON.parse(line.slice('HARNESS_RESULT '.length));
+  const afterResumeWorktrees = worktrees(repo).map((entry) => entry.path);
+  const afterRefs = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/dag', 'refs/heads/dag-task', 'refs/heads/dag-node']).stdout.split(/\r?\n/).filter(Boolean);
+  observe('t2-classic-crash', {
+    runId: run.id,
+    started,
+    aliveAfterKill,
+    beforeWorktrees,
+    afterKillWorktrees,
+    afterResumeWorktrees,
+    refsBefore: beforeRefs,
+    refsAfterResume: afterRefs,
+    resume: {
+      completed: result?.completed ?? [],
+      failed: result?.failed ?? [],
+      unfinished: result?.unfinished ?? [],
+      interrupted: result?.interrupted ?? null,
+    },
+  });
+  cleanupWorkers(dir);
+});
+
+test('T2 lean hard crash with 4 active workers: attempt worktrees and orphans', async () => {
+  const dir = tempDir();
+  const repo = gitRepo();
+  const run = newRun('lean-crash');
+  for (const id of ['a', 'b', 'c', 'd']) addTask(run, { title: id, spec: '', cmd: `work-${id}` });
+  run.settings.worktree = 'task';
+  run.settings.executionProfile = 'lean';
+  run.settings.concurrency = 4;
+  const config = {
+    repo, file: join(dir, 'run.json'), mode: 'classic', profile: 'lean', concurrency: 4, logDir: dir,
+    slow: true, sleepMs: 60_000, fastFlag: join(dir, 'fast'), workMs: 10, checkMs: 10,
+  };
+  saveRun(run, config.file);
+  const first = startHarness(config);
+  const started: Array<{ task: string; pid: number }> = [];
+  for (let i = 0; i < 3; i++) {
+    const line = await first.waitFor('WORKER_STARTED', 60_000);
+    const [, task, pid] = line.split(/\s+/);
+    started.push({ task, pid: Number(pid) });
+  }
+  const beforeWorktrees = worktrees(repo).map((entry) => entry.path);
+  const beforeRefs = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/dag', 'refs/heads/dag-task', 'refs/heads/dag-node']).stdout.split(/\r?\n/).filter(Boolean);
+  killOnly(first.child.pid!);
+  await first.exited;
+  const aliveAfterKill = started.filter((entry) => alive(entry.pid));
+  writeFileSync(config.fastFlag, 'fast');
+  const second = startHarness(config);
+  const line = await second.waitFor('HARNESS_RESULT', 120_000);
+  await second.exited;
+  const result = JSON.parse(line.slice('HARNESS_RESULT '.length));
+  const afterResumeWorktrees = worktrees(repo).map((entry) => entry.path);
+  const afterRefs = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/dag', 'refs/heads/dag-task', 'refs/heads/dag-node']).stdout.split(/\r?\n/).filter(Boolean);
+  observe('t2-lean-crash', {
+    runId: run.id,
+    started,
+    aliveAfterKill,
+    beforeWorktrees,
+    afterResumeWorktrees,
+    leftoverTaskDirs: afterResumeWorktrees.filter((path) => /[\\/]task_/.test(path)),
+    refsBefore: beforeRefs,
+    refsAfterResume: afterRefs,
+    resume: {
+      completed: result?.completed ?? [],
+      failed: result?.failed ?? [],
+      unfinished: result?.unfinished ?? [],
+      interrupted: result?.interrupted ?? null,
+    },
+  });
+  cleanupWorkers(dir);
+});

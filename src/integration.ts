@@ -2,6 +2,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, re
 import { dirname, join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { git, headCommit, mergeIntoIntegration, removeWorktree, worktreeRoot } from './git-worktree.js';
+import { testPause } from './test-pause.js';
 
 export interface IntegrationVerification {
   passed: boolean;
@@ -193,6 +194,7 @@ export async function integrateVerifiedCandidate(options: IntegrationOptions): P
       integrationRef: ref, expectedHead, sourceCommit, candidateCommit, verification, stage: 'intent',
       runId: options.runId, attemptId: options.attemptId, evidence: options.evidence };
     writeReceipt(options.receiptFile, receipt);
+    await testPause('lean-intent');
     if (!options.isCurrentAttempt()) return { merged: false, conflict: false, detail: 'Stale task attempt before publication' };
     const published = git(options.repoDir, ['update-ref', ref, candidateCommit, expectedHead]);
     if (published.code !== 0) return { merged: false, conflict: true, detail: `Accepted integration head changed before publication: ${published.stderr}` };

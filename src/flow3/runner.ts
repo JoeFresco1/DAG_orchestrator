@@ -19,6 +19,7 @@ import { createCodexQuotaProbe, quotaSignal, QuotaUnavailable, type QuotaProbe, 
 import { repairBrief } from './progress.js';
 import { chainWaves, checkGraph, overlaps, promptFor } from './graph.js';
 import { checkScriptCommands, commandMentionsPath, protectedRepairPath, repairDecision, transientProviderFailure } from './repair.js';
+import { testPause } from '../test-pause.js';
 
 interface Worker {
   path: string;
@@ -1181,6 +1182,7 @@ export class FlowRunner {
           const conflicts = git(path, ['diff', '--name-only', '--diff-filter=U']).stdout.split('\n').filter(Boolean);
           try {
             if (!conflicts.length) throw failure(`Merge failed: ${result.stderr || result.stdout}`, 'merge');
+            await testPause('flow3-conflict');
             const command = this.settings.conflictCommand ?? this.repairCommand();
             if (!command) throw failure(`Merge conflicts in ${conflicts.join(', ')}; configure flow3.conflictCommand. Verified source ${candidate.commit} is preserved.`, 'merge');
             const before = snapshot(path);
@@ -1197,6 +1199,7 @@ export class FlowRunner {
             throw failure(`Conflict resolution failed; verified source preserved: ${(error as Error).message}`, 'merge');
           }
         }
+        await testPause('flow3-clean-merge');
         try {
           const committed = git(path, ['-c', 'user.name=DAG Orchestrator', '-c', 'user.email=dag@localhost', '-c', 'core.hooksPath=', 'commit', '--allow-empty', '-m', `dag: integrate ${task.id}`], undefined, this.settings.phaseTimeouts?.land ?? PHASE_TIMEOUTS.land);
           if (committed.code) throw Error(committed.stderr || committed.stdout);
