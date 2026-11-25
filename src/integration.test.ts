@@ -98,6 +98,23 @@ test('intent without publication is reverified against accepted history', async 
   assert.equal(checks, 1);
 });
 
+test('intent recovery re-verifies and preserves a rejected candidate', async () => {
+  const options = fixture();
+  await integrateVerifiedCandidate(options);
+  const receipt = JSON.parse(readFileSync(options.receiptFile, 'utf8')) as IntegrationReceipt;
+  assert.equal(git(options.repoDir, ['update-ref', `refs/heads/${options.integrationBranch}`, receipt.expectedHead, receipt.candidateCommit]).code, 0);
+  receipt.stage = 'intent';
+  writeFileSync(options.receiptFile, JSON.stringify(receipt));
+  const acceptedBefore = accepted(options);
+  options.verify = async () => ({ passed: false, detail: 'regressed behavior' });
+  const result = await integrateVerifiedCandidate(options);
+  assert.equal(result.merged, false);
+  assert.equal(accepted(options), acceptedBefore, 'failed recovery must not publish');
+  const rejected = JSON.parse(readFileSync(`${options.receiptFile}.rejected.json`, 'utf8'));
+  assert.equal(rejected.verification.detail, 'regressed behavior');
+  assert.match(git(options.repoDir, ['for-each-ref', '--format=%(refname)', 'refs/dag-candidates/']).stdout, /refs\/dag-candidates\//);
+});
+
 test('candidate mutation and stale attempts cannot publish', async () => {
   const options = fixture();
   const before = accepted(options);

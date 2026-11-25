@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { git, headCommit, mergeIntoIntegration, removeWorktree, worktreeRoot } from './git-worktree.js';
@@ -37,6 +37,8 @@ export interface IntegrationOptions {
   runId?: string;
   attemptId?: string;
   evidence?: Record<string, unknown>;
+  /** Exact verified candidate to re-verify and publish when its baseline is current. */
+  candidateCommit?: string;
   isCurrentAttempt: () => boolean;
   verify: (candidatePath: string, candidateCommit: string) => Promise<IntegrationVerification>;
 }
@@ -127,8 +129,9 @@ export function reconcileIntegrationReceipt(options: Pick<IntegrationOptions,
     return { merged: true, conflict: false, detail: 'Recovered published integration acceptance', commit: receipt.candidateCommit, receipt };
   }
   if (receipt.stage === 'published') throw new Error('Published integration receipt is absent from accepted history');
-  // Publication never happened. The next attempt must build and verify on current H.
-  unlinkSync(options.receiptFile);
+  // Publication never happened. Keep the intent durable so an interrupted
+  // recovery can retry instead of losing the saved candidate; verification and
+  // publication still run against the current accepted head.
   return null;
 }
 
@@ -163,12 +166,21 @@ export async function integrateVerifiedCandidate(options: IntegrationOptions): P
   const root = worktreeRoot(options.repoDir, options.integrationBranch);
   mkdirSync(root, { recursive: true });
   const candidatePath = join(root, `candidate-${randomUUID().slice(0, 12)}`);
-  const add = git(options.repoDir, ['worktree', 'add', '--detach', candidatePath, expectedHead]);
+  const exact = options.candidateCommit;
+  const add = git(options.repoDir, ['worktree', 'add', '--detach', candidatePath, exact ?? expectedHead]);
   if (add.code !== 0) throw new Error(`Cannot create integration candidate: ${add.stderr}`);
   try {
-    const merge = mergeIntoIntegration(candidatePath, sourceCommit, options.taskId);
-    if (!merge.merged) return merge;
-    const candidateCommit = headCommit(candidatePath);
+    let candidateCommit: string;
+    if (exact) {
+      if (!isAncestor(options.repoDir, expectedHead, exact) || !isAncestor(options.repoDir, sourceCommit, exact)) {
+        return { merged: false, conflict: false, detail: 'Saved candidate does not contain its recorded inputs' };
+      }
+      candidateCommit = exact;
+    } else {
+      const merge = mergeIntoIntegration(candidatePath, sourceCommit, options.taskId);
+      if (!merge.merged) return merge;
+      candidateCommit = headCommit(candidatePath);
+    }
     // Keep rejected candidates inspectable after the throwaway checkout is removed.
     const candidateKey = createHash('sha256').update(`${ref}:${options.taskId}:${options.attemptId ?? options.attempt}:${candidateCommit}`).digest('hex');
     const pin = git(options.repoDir, ['update-ref', `refs/dag-candidates/${candidateKey}`, candidateCommit]);

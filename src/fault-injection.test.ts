@@ -296,6 +296,96 @@ test('T1b safeguard: unexpected mid-merge edits are preserved, aborted, and re-l
   assert.ok(/unexpected work/.test(preserved), 'unexpected work must be preserved before abort');
 });
 
+test('T1d lean: crash after publication but before receipt finalization reconciles without rework', async () => {
+  const dir = tempDir();
+  const { repo, file, run } = flowRun([
+    { id: 'a', goal: 'a', depends_on: [], touches: ['a.txt'], creates: [], relies_on: [], cmd: 'work-a', verify: 'verify-a' },
+  ], { concurrency: 1 });
+  run.settings.executionProfile = 'lean';
+  saveRun(run, file);
+  const first = startHarness({
+    repo, file, mode: 'classic', profile: 'lean', concurrency: 1, logDir: dir,
+    pauseStage: 'lean-intent', pauseRelease: join(dir, 'release'), workMs: 10, checkMs: 10,
+  });
+  await first.waitFor('DAG_TEST_PAUSE lean-intent', 90_000);
+  const paused = loadRun(file);
+  const task = Object.values(paused.tasks)[0];
+  const receipt = JSON.parse(readFileSync(task.integrationReceipt!, 'utf8'));
+  const integration = integrationPath(repo, run.id)!;
+  git(integration, ['checkout', '--detach', 'HEAD']);
+  const published = git(repo, ['update-ref', `refs/heads/dag/${run.id}`, receipt.candidateCommit, receipt.expectedHead]);
+  assert.equal(published.code, 0);
+  const workBefore = workStarts(dir);
+  killOnly(first.child.pid!);
+  await first.exited;
+
+  const second = startHarness({ repo, file, mode: 'classic', profile: 'lean', concurrency: 1, logDir: dir, workMs: 10, checkMs: 10 });
+  const line = await second.waitFor('HARNESS_RESULT', 120_000);
+  await second.exited;
+  const result = JSON.parse(line.slice('HARNESS_RESULT '.length));
+  const after = loadRun(file);
+  const receiptAfter = existsSync(task.integrationReceipt!) ? JSON.parse(readFileSync(task.integrationReceipt!, 'utf8')) : null;
+  observe('t1d-lean-published-unfinalized', {
+    runId: run.id,
+    candidate: receipt.candidateCommit,
+    accepted: git(repo, ['rev-parse', `dag/${run.id}`]).stdout.trim(),
+    receiptStage: receiptAfter?.stage ?? null,
+    workBeforeResume: workBefore,
+    workAfterResume: workStarts(dir),
+    attempts: after.tasks[task.id].attempts,
+    status: after.tasks[task.id].status,
+    completed: result?.completed ?? [],
+  });
+  assert.equal(git(repo, ['rev-parse', `dag/${run.id}`]).stdout.trim(), receipt.candidateCommit, 'published candidate must remain the accepted head');
+  assert.equal(receiptAfter?.stage, 'published');
+  assert.equal(workStarts(dir), workBefore, 'published receipt recovery must not reimplement');
+  assert.equal(after.tasks[task.id].attempts, 1);
+});
+
+test('T1d lean: a mismatched receipt cannot publish against the wrong baseline', async () => {
+  const dir = tempDir();
+  const { repo, file, run } = flowRun([
+    { id: 'a', goal: 'a', depends_on: [], touches: ['a.txt'], creates: [], relies_on: [], cmd: 'work-a', verify: 'verify-a' },
+  ], { concurrency: 1 });
+  run.settings.executionProfile = 'lean';
+  saveRun(run, file);
+  const first = startHarness({
+    repo, file, mode: 'classic', profile: 'lean', concurrency: 1, logDir: dir,
+    pauseStage: 'lean-intent', pauseRelease: join(dir, 'release'), workMs: 10, checkMs: 10,
+  });
+  await first.waitFor('DAG_TEST_PAUSE lean-intent', 90_000);
+  const paused = loadRun(file);
+  const task = Object.values(paused.tasks)[0];
+  const receiptFile = task.integrationReceipt!;
+  const receipt = JSON.parse(readFileSync(receiptFile, 'utf8'));
+  const acceptedBefore = git(repo, ['rev-parse', `dag/${run.id}`]).stdout.trim();
+  receipt.candidateCommit = receipt.expectedHead;
+  writeFileSync(receiptFile, JSON.stringify(receipt));
+  const workBefore = workStarts(dir);
+  killOnly(first.child.pid!);
+  await first.exited;
+
+  const second = startHarness({ repo, file, mode: 'classic', profile: 'lean', concurrency: 1, logDir: dir, workMs: 10, checkMs: 10 });
+  const line = await second.waitFor('HARNESS_RESULT', 120_000);
+  await second.exited;
+  const result = JSON.parse(line.slice('HARNESS_RESULT '.length));
+  const after = loadRun(file);
+  observe('t1d-lean-mismatched-receipt', {
+    runId: run.id,
+    acceptedBefore,
+    acceptedAfter: git(repo, ['rev-parse', `dag/${run.id}`]).stdout.trim(),
+    workBeforeResume: workBefore,
+    workAfterResume: workStarts(dir),
+    status: after.tasks[task.id].status,
+    attempts: after.tasks[task.id].attempts,
+    completed: result?.completed ?? [],
+    failed: result?.failed ?? [],
+    stopped: result?.stopped ?? null,
+  });
+  assert.equal(git(repo, ['rev-parse', `dag/${run.id}`]).stdout.trim(), acceptedBefore, 'a mismatched receipt must not publish');
+  assert.equal(workStarts(dir), workBefore, 'a mismatched receipt must not trigger reimplementation');
+});
+
 test('T1c Flow 3: conflict with no conflictCommand, kill mid-conflict, resume', async () => {
   const dir = tempDir();
   const { repo, file, run } = flowRun([
@@ -368,6 +458,8 @@ test('T1d lean: kill between intent receipt and published receipt', async () => 
   const result = JSON.parse(resultLine.slice('HARNESS_RESULT '.length));
   const after = loadRun(file);
   const receiptAfterResume = receiptFile && existsSync(receiptFile) ? JSON.parse(readFileSync(receiptFile, 'utf8')) : null;
+  const acceptedAfterResume = git(repo, ['rev-parse', `dag/${run.id}`]).stdout.trim();
+  const integrationMerges = git(repo, ['log', '--first-parent', '--merges', '--format=%s', `dag/${run.id}`]).stdout.split(/\r?\n/).filter((line) => line.includes(`dag: integrate ${task.id}`));
   observe('t1d-lean-intent-crash', {
     runId: run.id,
     receiptAtPause: { stage: receiptAtPause.stage, expectedHead: receiptAtPause.expectedHead, sourceCommit: receiptAtPause.sourceCommit, candidateCommit: receiptAtPause.candidateCommit },
@@ -378,10 +470,21 @@ test('T1d lean: kill between intent receipt and published receipt', async () => 
     workAfterResume: workStarts(dir),
     reimplemented: workStarts(dir) > workBefore,
     receiptAfterResume: receiptAfterResume ? { stage: receiptAfterResume.stage } : null,
+    acceptedAfterResume,
+    integrationMerges,
     resume: { completed: result?.completed ?? [], failed: result?.failed ?? [], unfinished: result?.unfinished ?? [], interrupted: result?.interrupted ?? null },
     taskStatusAfterResume: Object.fromEntries(Object.values(after.tasks).map((task) => [task.id, task.status])),
     attemptsAfterResume: Object.fromEntries(Object.values(after.tasks).map((task) => [task.id, task.attempts])),
   });
+  assert.equal(workStarts(dir), workBefore, 'lean intent recovery must not reimplement');
+  assert.equal(after.tasks[task.id].attempts, 1, 'lean intent recovery must not consume an attempt');
+  assert.equal(receiptAfterResume?.stage, 'published', 'the recovered intent must be finalized as published');
+  assert.equal(acceptedAfterResume, receiptAtPause.candidateCommit, 'the saved candidate must be published exactly once');
+  const third = startHarness({ repo, file, mode: 'classic', profile: 'lean', concurrency: 1, logDir: dir, workMs: 10, checkMs: 10 });
+  await third.waitFor('HARNESS_RESULT', 120_000);
+  await third.exited;
+  assert.equal(git(repo, ['rev-parse', `dag/${run.id}`]).stdout.trim(), acceptedAfterResume, 'a second resume must not republish or reimplement');
+  assert.equal(workStarts(dir), workBefore, 'a second resume must not reimplement');
 });
 
 // ---------------------------------------------------------------------------
