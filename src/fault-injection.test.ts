@@ -8,7 +8,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, write
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DagRunner, type Executor } from './runner.js';
-import { git } from './git-worktree.js';
+import { createTaskWorktree, ensureIntegrationWorktree, git } from './git-worktree.js';
 import { addTask, loadRun, newRun, saveRun } from './store.js';
 import { compileFlowPlan } from './flow3/graph.js';
 import { gitRepo, tempDir } from './test-helpers.js';
@@ -518,6 +518,93 @@ test('T3b classic and lean: conflict feedback reaches the redo and both writers 
   assert.equal(lean.bothWriters, true, 'lean redo must keep both writers');
 });
 
+test('T2 orphan reaping is scoped to recorded pids and does not touch another run', async () => {
+  const dir = tempDir();
+  const repo = gitRepo();
+  const run = newRun('scope-orphans');
+  const task = addTask(run, { title: 'interrupted', spec: '', cmd: 'work' });
+  const file = join(dir, 'run.json');
+  const otherFile = join(dir, 'other-run.json');
+  const sleeper = () => {
+    const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},60000)'], { detached: true, stdio: 'ignore', windowsHide: true });
+    child.unref();
+    return child.pid!;
+  };
+  const recorded = sleeper();
+  const unrelated = sleeper();
+  const otherRunPid = sleeper();
+  task.status = 'running';
+  task.pid = recorded;
+  task.startedAt = new Date().toISOString();
+  saveRun(run, file);
+  const other = newRun('other-active');
+  const otherTask = addTask(other, { title: 'other', spec: '', cmd: 'work' });
+  otherTask.status = 'running';
+  otherTask.pid = otherRunPid;
+  saveRun(other, otherFile);
+
+  const runner = new DagRunner(run, {
+    cwd: repo, file, persist: (state) => saveRun(state, file), concurrency: 1,
+    executor: async () => ({ exitCode: 0, output: 'ok' }),
+  });
+  await runner.start();
+  observe('t2-orphan-scope', {
+    recorded, unrelated, otherRunPid,
+    recordedAlive: alive(recorded),
+    unrelatedAlive: alive(unrelated),
+    otherRunPidAlive: alive(otherRunPid),
+    completed: run.tasks[task.id].status,
+    interrupted: runner.result?.interrupted ?? null,
+  });
+  assert.equal(alive(recorded), false, 'recorded orphan must be reaped');
+  assert.equal(alive(unrelated), true, 'unrecorded process must not be killed');
+  assert.equal(alive(otherRunPid), true, 'another run’s recorded pid must not be killed');
+  killTree(recorded); killTree(unrelated); killTree(otherRunPid);
+});
+
+test('T2 recovery is resumable after interruption between salvage and worktree removal', async () => {
+  const dir = tempDir();
+  const repo = gitRepo();
+  const run = newRun('recovery-interruption');
+  addTask(run, { title: 'a', spec: '', cmd: 'work-a' });
+  const file = join(repo, 'dag.run.json');
+  saveRun(run, file);
+  const integration = ensureIntegrationWorktree(repo, run.id);
+  const task = createTaskWorktree(repo, run.id, 'a', integration.branch);
+  writeFileSync(join(task.path, 'uncommitted.txt'), 'keep me\n');
+  const config = {
+    repo, file, mode: 'classic', concurrency: 1, logDir: dir,
+    pauseStage: 'reconcile-after-salvage', pauseRelease: join(dir, 'release'), workMs: 10, checkMs: 10,
+  };
+  const first = startHarness(config);
+  await first.waitFor('DAG_TEST_PAUSE reconcile-after-salvage', 60_000);
+  const refsAtPause = git(repo, ['for-each-ref', 'refs/dag-salvage', '--format=%(refname)%09%(objectname)']).stdout.split(/\r?\n/).filter(Boolean);
+  assert.ok(refsAtPause.length > 0, 'salvage must be durable before worktree removal');
+  assert.ok(existsSync(task.path), 'interruption must leave the worktree for the next recovery pass');
+  killOnly(first.child.pid!);
+  await first.exited;
+
+  const second = startHarness({ ...config, pauseStage: undefined, pauseRelease: undefined });
+  const line = await second.waitFor('HARNESS_RESULT', 120_000);
+  await second.exited;
+  const result = JSON.parse(line.slice('HARNESS_RESULT '.length));
+  const refsAfter = git(repo, ['for-each-ref', 'refs/dag-salvage', '--format=%(refname)%09%(objectname)']).stdout.split(/\r?\n/).filter(Boolean);
+  const salvageCommit = refsAfter[0]?.split('\t')[1];
+  observe('t2-recovery-interruption', {
+    runId: run.id,
+    refsAtPause,
+    refsAfter,
+    worktreeRemovedAfterResume: !existsSync(task.path),
+    salvageKeepsFile: salvageCommit ? git(repo, ['show', `${salvageCommit}:uncommitted.txt`]).stdout.trim() : null,
+    completed: result?.completed ?? [],
+    failed: result?.failed ?? [],
+  });
+  assert.ok(refsAfter.length > 0, 'salvage ref must survive the interrupted recovery');
+  assert.equal(existsSync(task.path), false, 'the next recovery pass must remove the worktree');
+  assert.equal(git(repo, ['show', `${salvageCommit}:uncommitted.txt`]).stdout.trim(), 'keep me');
+  assert.deepEqual(result?.completed?.length, 1);
+});
+
 // ---------------------------------------------------------------------------
 // T4: concurrency-limited ordering with one long chain and one short task.
 // ---------------------------------------------------------------------------
@@ -597,6 +684,9 @@ test('T2 Flow 3 hard crash with 4 active workers: leftover worktrees, refs, orph
   const afterResumeWorktrees = worktrees(repo).map((entry) => entry.path);
   const afterResumeRefs = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/dag', 'refs/heads/dag-task', 'refs/heads/dag-node', 'refs/dag-salvage']).stdout.split(/\r?\n/).filter(Boolean);
   const leftoverWorkerDirs = afterResumeWorktrees.filter((path) => /[\\/]worker-/.test(path));
+  const remainingWorktrees = afterResumeWorktrees.filter((path) => resolve(path) !== resolve(repo));
+  const aliveAfterResume = started.filter((entry) => alive(entry.pid));
+  const salvageRefs = afterResumeRefs.filter((ref) => ref.startsWith('refs/dag-salvage/'));
   observe('t2-flow3-crash', {
     runId: run.id,
     started,
@@ -606,6 +696,9 @@ test('T2 Flow 3 hard crash with 4 active workers: leftover worktrees, refs, orph
     existingAfterKill,
     afterResumeWorktrees,
     leftoverWorkerDirs,
+    remainingWorktrees,
+    aliveAfterResume,
+    salvageRefs,
     refsBefore: beforeRefs,
     refsAfterResume: afterResumeRefs,
     resume: {
@@ -617,6 +710,20 @@ test('T2 Flow 3 hard crash with 4 active workers: leftover worktrees, refs, orph
       issues: result?.flow3?.issues ?? [],
     },
   });
+  assert.deepEqual(remainingWorktrees, [], 'resume must remove every dead-run worktree');
+  const reaped = executorLog(dir).filter((event) => event.event === 'dag' && /reaped \d+\/\d+ orphan/.test((event as { message?: string }).message ?? '')).map((event) => (event as { message?: string }).message ?? '');
+  assert.ok(reaped.some((message) => /reaped (\d+)\/\1 orphan/.test(message)), `resume must report reaping every orphan: ${reaped.join('; ')}`);
+  assert.ok(salvageRefs.length > 0, 'uncommitted worker edits must be salvaged before removal');
+  const workBeforeThird = workStarts(dir);
+  const third = startHarness(config);
+  await third.waitFor('HARNESS_RESULT', 120_000);
+  await third.exited;
+  assert.equal(workStarts(dir), workBeforeThird, 'a second resume must be idempotent and must not reimplement');
+  assert.deepEqual(
+    worktrees(repo).map((entry) => entry.path).filter((path) => resolve(path) !== resolve(repo)),
+    [],
+    'a second resume must not leave worktrees',
+  );
   // Clean up every deliberately detached worker so the suite cannot leak them.
   cleanupWorkers(dir);
 });
@@ -652,7 +759,10 @@ test('T2 classic worktree task hard crash with 4 active workers: resume reconcil
   await second.exited;
   const result = JSON.parse(line.slice('HARNESS_RESULT '.length));
   const afterResumeWorktrees = worktrees(repo).map((entry) => entry.path);
-  const afterRefs = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/dag', 'refs/heads/dag-task', 'refs/heads/dag-node']).stdout.split(/\r?\n/).filter(Boolean);
+  const afterRefs = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/dag', 'refs/heads/dag-task', 'refs/heads/dag-node', 'refs/dag-salvage']).stdout.split(/\r?\n/).filter(Boolean);
+  const remainingWorktrees = afterResumeWorktrees.filter((path) => resolve(path) !== resolve(repo));
+  const aliveAfterResume = started.filter((entry) => alive(entry.pid));
+  const salvageRefs = afterRefs.filter((ref) => ref.startsWith('refs/dag-salvage/'));
   observe('t2-classic-crash', {
     runId: run.id,
     started,
@@ -660,6 +770,9 @@ test('T2 classic worktree task hard crash with 4 active workers: resume reconcil
     beforeWorktrees,
     afterKillWorktrees,
     afterResumeWorktrees,
+    remainingWorktrees,
+    aliveAfterResume,
+    salvageRefs,
     refsBefore: beforeRefs,
     refsAfterResume: afterRefs,
     resume: {
@@ -669,6 +782,10 @@ test('T2 classic worktree task hard crash with 4 active workers: resume reconcil
       interrupted: result?.interrupted ?? null,
     },
   });
+  assert.deepEqual(remainingWorktrees, [], 'classic resume must remove every dead-run worktree');
+  const reaped = executorLog(dir).filter((event) => event.event === 'dag' && /reaped \d+\/\d+ orphan/.test((event as { message?: string }).message ?? '')).map((event) => (event as { message?: string }).message ?? '');
+  assert.ok(reaped.some((message) => /reaped (\d+)\/\1 orphan/.test(message)), `classic resume must report reaping every orphan: ${reaped.join('; ')}`);
+  assert.ok(salvageRefs.length > 0, 'classic resume must salvage uncommitted worker edits');
   cleanupWorkers(dir);
 });
 
@@ -703,13 +820,19 @@ test('T2 lean hard crash with 4 active workers: attempt worktrees and orphans', 
   await second.exited;
   const result = JSON.parse(line.slice('HARNESS_RESULT '.length));
   const afterResumeWorktrees = worktrees(repo).map((entry) => entry.path);
-  const afterRefs = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/dag', 'refs/heads/dag-task', 'refs/heads/dag-node']).stdout.split(/\r?\n/).filter(Boolean);
+  const afterRefs = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/dag', 'refs/heads/dag-task', 'refs/heads/dag-node', 'refs/dag-salvage']).stdout.split(/\r?\n/).filter(Boolean);
+  const remainingWorktrees = afterResumeWorktrees.filter((path) => resolve(path) !== resolve(repo));
+  const aliveAfterResume = started.filter((entry) => alive(entry.pid));
+  const salvageRefs = afterRefs.filter((ref) => ref.startsWith('refs/dag-salvage/'));
   observe('t2-lean-crash', {
     runId: run.id,
     started,
     aliveAfterKill,
     beforeWorktrees,
     afterResumeWorktrees,
+    remainingWorktrees,
+    aliveAfterResume,
+    salvageRefs,
     leftoverTaskDirs: afterResumeWorktrees.filter((path) => /[\\/]task_/.test(path)),
     refsBefore: beforeRefs,
     refsAfterResume: afterRefs,
@@ -720,5 +843,9 @@ test('T2 lean hard crash with 4 active workers: attempt worktrees and orphans', 
       interrupted: result?.interrupted ?? null,
     },
   });
+  assert.deepEqual(remainingWorktrees, [], 'lean resume must remove every dead-run worktree');
+  const reaped = executorLog(dir).filter((event) => event.event === 'dag' && /reaped \d+\/\d+ orphan/.test((event as { message?: string }).message ?? '')).map((event) => (event as { message?: string }).message ?? '');
+  assert.ok(reaped.some((message) => /reaped (\d+)\/\1 orphan/.test(message)), `lean resume must report reaping every orphan: ${reaped.join('; ')}`);
+  assert.ok(salvageRefs.length > 0, 'lean resume must salvage uncommitted worker edits');
   cleanupWorkers(dir);
 });

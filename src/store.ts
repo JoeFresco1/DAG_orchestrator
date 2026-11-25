@@ -1217,24 +1217,36 @@ export function killPid(pid: number): boolean {
 
 // Reap processes left behind by a crashed run. Returns per-pid outcomes so the
 // caller can report what was actually found and killed.
-export function killOrphans(run: Run): { pid: number; killed: boolean }[] {
+export function killOrphans(run: Run, recovered: number[] = []): { pid: number; killed: boolean }[] {
   const out: { pid: number; killed: boolean }[] = [];
+  const seen = new Set<number>();
   for (const investigation of Object.values(run.flowState?.investigations ?? {})) {
-    if (!investigation.pid) continue;
+    if (!investigation.pid || seen.has(investigation.pid)) continue;
     const pid = investigation.pid, killed = killPid(pid);
+    seen.add(pid);
     investigation.pid = null;
     out.push({ pid, killed });
     logEvent(run, 'note', null, `investigation orphan pid ${pid}: ${killed ? 'killed' : 'not found'}`);
   }
   for (const task of Object.values(run.tasks)) {
-    if (task.pid === null) continue;
+    if (task.pid === null || seen.has(task.pid)) continue;
     const pid = task.pid;
     const killed = killPid(pid);
     // Forget the pid: on Windows they are recycled quickly, and a stale entry
     // would let a later kill-orphans tree-kill an unrelated process.
+    seen.add(pid);
     task.pid = null;
     out.push({ pid, killed });
     logEvent(run, 'note', task.id, `orphan pid ${pid}: ${killed ? 'killed' : 'not found'}`);
+  }
+  // recoverInterrupted forgets the pid before reaping, so callers pass the
+  // pids it observed. Reaping is scoped to this run's own records.
+  for (const pid of recovered) {
+    if (!Number.isSafeInteger(pid) || pid <= 0 || seen.has(pid)) continue;
+    const killed = killPid(pid);
+    seen.add(pid);
+    out.push({ pid, killed });
+    logEvent(run, 'note', null, `recovered orphan pid ${pid}: ${killed ? 'killed' : 'not found'}`);
   }
   touch(run);
   return out;
