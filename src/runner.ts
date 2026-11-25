@@ -37,6 +37,7 @@ import {
   describeDeps,
   gateBlocks,
   isTerminal,
+  orderByRemaining,
   topoSort,
 } from './graph.js';
 import { attemptsForChain, planAttempt, type HarnessCandidate } from './harness-chain.js';
@@ -1098,7 +1099,7 @@ export class DagRunner {
       if (!this.stopping) {
         // topoSort gives a deterministic order (depth, then seq), so tasks
         // that become ready together start together in the same order.
-        for (const task of topoSort(run)) {
+        for (const task of orderByRemaining(run, topoSort(run))) {
           if (running.size >= concurrency) break;
           if (scope !== null && !scope.has(task.id)) continue;
           if (task.status !== 'pending' && task.status !== 'ready') continue;
