@@ -546,7 +546,8 @@ export class FlowRunner {
     // candidate stays reachable (the documented chain contract), so a
     // three-candidate chain is not silently cut off at two.
     const chain = task.harnessChain ?? this.state.settings.harnessChain;
-    const attemptLimit = Math.max(chain?.length ?? 0, Math.min(2, Math.max(1, task.maxAttempts)));
+    // Merge redos have their own budget and never consume implementation attempts.
+    const attemptLimit = Math.max(chain?.length ?? 0, Math.min(2, Math.max(1, task.maxAttempts))) + (task.mergeRetries ?? 0);
     try {
       const saved = task.nodeState?.candidate;
       const priorRepair = task.nodeState?.repairContext;
@@ -664,7 +665,10 @@ export class FlowRunner {
             early.workSettled();
             await early.verificationReady;
           }
-          if (task.nodeState?.candidate) throw error; // landing is never an implementation retry
+          if (task.nodeState?.candidate) {
+            if ((error as { requeue?: boolean }).requeue === true && this.retryMergeConflict(task, error)) return false;
+            throw error; // a non-conflict landing failure is never an implementation retry
+          }
           task.lastRejection = error instanceof Error ? error.message : String(error);
           task.failureKind = (error as { kind?: FailureKind }).kind ?? 'exit';
           const interrupted = error as { quotaProvider?: string; remainingMs?: number };
@@ -1221,6 +1225,33 @@ export class FlowRunner {
     }
   }
 
+  /** A merge conflict is redone on the new base, bounded by mergeRounds. */
+  private retryMergeConflict(task: Task, error: unknown): boolean {
+    const budget = this.state.settings.mergeRounds ?? 2;
+    const message = error instanceof Error ? error.message : String(error);
+    if ((task.mergeRetries ?? 0) < budget) {
+      task.mergeRetries = (task.mergeRetries ?? 0) + 1;
+      task.lastRejection = `Resolve this conflict on the accepted integration baseline: ${message}`;
+      // Keep the candidate's pinned branch as evidence, but redo the work so it
+      // is authored on the new accepted base rather than replaying the old diff.
+      if (task.nodeState) delete task.nodeState.candidate;
+      task.status = 'pending';
+      task.failureKind = null;
+      task.result = message;
+      task.finishedAt = null;
+      this.schedulingChanged = true;
+      this.event('task-retry', task.id, `merge conflict; redoing on the merged base (${task.mergeRetries}/${budget})`);
+      this.save();
+      return true;
+    }
+    task.status = 'failed';
+    task.failureKind = 'merge';
+    task.result = `merge conflict after ${task.mergeRetries} redo(s): ${message}`;
+    this.event('task-fail', task.id, `merge conflict after ${task.mergeRetries} redo(s)`);
+    this.save();
+    return false;
+  }
+
   private async land(task: Task, candidate: Candidate): Promise<void> {
     const queued = Date.now();
     const land = async () => {
@@ -1248,11 +1279,18 @@ export class FlowRunner {
         const result = git(path, ['-c', 'user.name=DAG Orchestrator', '-c', 'user.email=dag@localhost', '-c', 'core.hooksPath=', 'merge', '--no-ff', '--no-commit', candidate.commit], undefined, this.settings.phaseTimeouts?.land ?? PHASE_TIMEOUTS.land);
         if (result.code) {
           const conflicts = git(path, ['diff', '--name-only', '--diff-filter=U']).stdout.split('\n').filter(Boolean);
+          if (!conflicts.length) throw failure(`Merge failed: ${result.stderr || result.stdout}`, 'merge');
+          await testPause('flow3-conflict');
+          const command = this.settings.conflictCommand ?? this.repairCommand();
+          if (!command) {
+            git(path, ['merge', '--abort']);
+            if (!this.integrationTainted) git(path, ['reset', '--hard', task.diffBase!]);
+            throw Object.assign(
+              failure(`Merge conflicts in ${conflicts.join(', ')}; configure flow3.conflictCommand. Verified source ${candidate.commit} is preserved.`, 'merge'),
+              { requeue: true },
+            );
+          }
           try {
-            if (!conflicts.length) throw failure(`Merge failed: ${result.stderr || result.stdout}`, 'merge');
-            await testPause('flow3-conflict');
-            const command = this.settings.conflictCommand ?? this.repairCommand();
-            if (!command) throw failure(`Merge conflicts in ${conflicts.join(', ')}; configure flow3.conflictCommand. Verified source ${candidate.commit} is preserved.`, 'merge');
             const before = snapshot(path);
             const markers = new Map(conflicts.map(file => [file, readFileSync(join(path, file), 'utf8')]));
             const resolver = { ...task, spec: `Resolve only Git conflict marker blocks in ${conflicts.join(', ')}. Preserve every byte outside those blocks and every other file. Do not rerun node ${task.id}. Do not commit or run Git commands.` };
