@@ -40,9 +40,12 @@ export interface UxCaseStep {
   from: string;
   to: string;
   actor: string;
+  /** Destination actor; differs from `actor` only on handoff steps, which switch to the destination actor's isolated session (UXG-04). */
+  toActor: string;
   trigger: UxTrigger;
   captures?: Record<string, string>;
-  assertions: Array<{ id: string; source: string }>;
+  /** Full assertion records: the replay executes them, so they carry kind, target and expected value. */
+  assertions: UxAssertion[];
 }
 
 /** One finite replayable case, compiled from exactly one explicit variant (UXG-03). */
@@ -326,10 +329,11 @@ export function sealUxGraph(input: unknown, options: { root: string }): UxSealRe
         if (from) actors.add(String(from.actor));
         if (to) actors.add(String(to.actor));
         if (from && to) steps.push({
-          transition: String(transition.id), from: String(transition.from), to: String(transition.to), actor: String(from.actor),
+          transition: String(transition.id), from: String(transition.from), to: String(transition.to),
+          actor: String(from.actor), toActor: String(to.actor),
           trigger: transition.trigger,
           ...(isRecord(transition.captures) && Object.keys(transition.captures).length ? { captures: transition.captures as Record<string, string> } : {}),
-          assertions: (transition.assertions as UxAssertion[]).map((a) => ({ id: String(a.id), source: String(a.source) })),
+          assertions: [...(transition.assertions as UxAssertion[])],
         });
         previous = String(transition.to);
       }
