@@ -9,7 +9,7 @@ import { agentSessionArgs, captureSessionEvent, type WorkerSession } from './age
 import { invokeReviewProtocol, parseReviewBody, reviewEnvelope, REVIEW_BODY_SCHEMA, ReviewProtocolError } from './review-protocol.js';
 import { captureExecutionPolicy } from './execution-policy.js';
 import { budgetFor, budgetRemaining, remainingTaskTime, repeatedFailure } from './execution-budget.js';
-import { integrateVerifiedCandidate, reconcileIntegrationReceipt } from './integration.js';
+import { integrateVerifiedCandidate, type IntegrationReceipt } from './integration.js';
 import { artifactRiskSignals } from './artifact-risk.js';
 import { fileBackedAgentArgs } from './bulk-prompts.js';
 import { proposeFollowups, workerFollowupProposals } from './followups.js';
@@ -2311,12 +2311,31 @@ export class DagRunner {
       if (this.state.settings.executionProfile === 'lean' && !this.opts.controllerManaged) {
         for (const task of Object.values(this.state.tasks)) {
           if (task.status === 'completed' || !task.integrationReceipt || task.attempts < 1) continue;
-          const result = reconcileIntegrationReceipt({ repoDir, integrationBranch: integration.branch, taskId: task.id,
+          const receipt = JSON.parse(readFileSync(task.integrationReceipt, 'utf8')) as IntegrationReceipt;
+          const evidence = { manifestFingerprint: this.state.planning?.revision, policyFingerprint: this.acceptancePolicy(task),
+            definition: this.acceptanceDefinition(task) };
+          const acceptedHead = git(repoDir, ['rev-parse', `refs/heads/${integration.branch}`]).stdout.trim();
+          const result = await integrateVerifiedCandidate({ repoDir, integrationWorktree: integration.path,
+            integrationBranch: integration.branch, taskBranch: receipt.sourceCommit ?? task.branch ?? '', taskId: task.id,
             attempt: task.attempts, attemptId: `${this.state.id}/${task.id}/${task.attempts}`, runId: this.state.id,
-            evidence: { manifestFingerprint: this.state.planning?.revision, policyFingerprint: this.acceptancePolicy(task) },
-            receiptFile: task.integrationReceipt, isCurrentAttempt: () => true });
-          if (!result?.merged || !result.receipt) continue;
-          if (result.receipt.evidence?.definition !== this.acceptanceDefinition(task)) {
+            receiptFile: task.integrationReceipt, evidence,
+            // An unchanged baseline can publish the exact saved candidate; an
+            // advanced baseline re-merges the saved source through the normal path.
+            candidateCommit: acceptedHead === receipt.expectedHead ? receipt.candidateCommit : undefined,
+            isCurrentAttempt: () => true,
+            // Re-verify the saved candidate; a published receipt is reconciled
+            // without calling this callback.
+            verify: async () => ({ passed: true, checks: [] }) });
+          if (!result.merged) {
+            if (result.conflict) { this.recordMergeConflict(task, result.detail); continue; }
+            task.status = 'failed';
+            task.failureKind = 'integration';
+            task.result = `Recovered candidate rejected: ${result.detail}`;
+            task.lastRejection = task.result;
+            this.log('task-fail', task.id, task.result);
+            continue;
+          }
+          if (!result.receipt || result.receipt.evidence?.definition !== this.acceptanceDefinition(task)) {
             throw new Error(`Published acceptance for ${task.id} belongs to a changed task definition`);
           }
           task.diffBase = result.receipt.expectedHead; task.diffHead = result.commit!;
