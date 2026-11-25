@@ -311,6 +311,39 @@ export function findRedundantDeps(run: Run, onlyId?: string): RedundantDep[] {
   return out;
 }
 
+/** Longest remaining path from each task to a sink, within `scope`. */
+export function remainingDepths(run: Run, scope?: Set<string>): Map<string, number> {
+  const children = new Map<string, string[]>();
+  const inScope = (id: string) => !scope || scope.has(id);
+  for (const task of Object.values(run.tasks)) {
+    if (!inScope(task.id)) continue;
+    for (const dep of task.deps) {
+      if (!inScope(dep)) continue;
+      children.set(dep, [...(children.get(dep) ?? []), task.id]);
+    }
+  }
+  const depths = new Map<string, number>();
+  const visit = (id: string): number => {
+    const cached = depths.get(id);
+    if (cached !== undefined) return cached;
+    const kids = children.get(id) ?? [];
+    const depth = kids.length ? 1 + Math.max(...kids.map(visit)) : 0;
+    depths.set(id, depth);
+    return depth;
+  };
+  for (const task of Object.values(run.tasks)) if (inScope(task.id)) visit(task.id);
+  return depths;
+}
+
+/** Ready work first by longest remaining path to a sink; existing order breaks ties. */
+export function orderByRemaining<T extends { id: string }>(run: Run, tasks: T[], scope?: Set<string>): T[] {
+  const remaining = remainingDepths(run, scope);
+  return tasks
+    .map((task, index) => ({ task, index }))
+    .sort((a, b) => (remaining.get(b.task.id) ?? 0) - (remaining.get(a.task.id) ?? 0) || a.index - b.index)
+    .map((entry) => entry.task);
+}
+
 /** One longest root-to-leaf path (ids, root first). Empty when no tasks. */
 export function longestChain(run: Run): string[] {
   const depths = computeDepths(run);

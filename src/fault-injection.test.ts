@@ -825,15 +825,16 @@ test('T2 recovery is resumable after interruption between salvage and worktree r
 // ---------------------------------------------------------------------------
 // T4: concurrency-limited ordering with one long chain and one short task.
 // ---------------------------------------------------------------------------
-test('T4 concurrency-limited critical path: author order decides whether the long chain starts first', async () => {
-  async function classic(shortFirst: boolean) {
+test('T4 critical path starts the long chain first in both engines', async () => {
+  const median = (values: number[]) => values.slice().sort((a, b) => a - b)[Math.floor(values.length / 2)];
+  async function classic(shortFirst: boolean, concurrency: number) {
     const repo = gitRepo();
     const run = newRun('classic-critical-path');
     const ids = shortFirst ? ['S', 'L1', 'L2', 'L3'] : ['L1', 'L2', 'L3', 'S'];
     const created: Record<string, ReturnType<typeof addTask>> = {};
     for (const id of ids) created[id] = addTask(run, { title: id, spec: '', cmd: `work-${id}` });
     created.L2.deps = [created.L1.id]; created.L3.deps = [created.L2.id];
-    run.settings.concurrency = 1;
+    run.settings.concurrency = concurrency;
     const starts: Array<{ task: string; at: number }> = [];
     const titles = new Map(Object.values(run.tasks).map((task) => [task.id, task.title]));
     const executor: Executor = async (task) => {
@@ -841,28 +842,55 @@ test('T4 concurrency-limited critical path: author order decides whether the lon
       await new Promise((done) => setTimeout(done, 25));
       return { exitCode: 0, output: 'ok' };
     };
-    await new DagRunner(run, { cwd: repo, concurrency: 1, executor }).start();
-    return starts.map((entry) => titles.get(entry.task) ?? entry.task);
+    const started = Date.now();
+    await new DagRunner(run, { cwd: repo, concurrency, executor }).start();
+    return { order: starts.map((entry) => titles.get(entry.task) ?? entry.task), ms: Date.now() - started };
   }
-  async function flow3(shortFirst: boolean) {
+  async function flow3(shortFirst: boolean, concurrency: number) {
     const dir = tempDir();
     const order = shortFirst ? ['S', 'L1', 'L2', 'L3'] : ['L1', 'L2', 'L3', 'S'];
     const nodes = order.map((id) => ({
       id, goal: id, depends_on: id === 'L2' ? ['L1'] : id === 'L3' ? ['L2'] : [],
       touches: [`${id}.txt`], creates: [], relies_on: [], cmd: `work-${id}`, verify: `verify-${id}`,
     }));
-    const { repo, file } = flowRun(nodes, { concurrency: 1 });
-    const config = { repo, file, mode: 'flow3', concurrency: 1, logDir: dir, workMs: 25, checkMs: 10 };
+    const { repo, file } = flowRun(nodes, { concurrency });
+    const config = { repo, file, mode: 'flow3', concurrency, logDir: dir, workMs: 25, checkMs: 10 };
+    const started = Date.now();
     const h = startHarness(config);
     await h.waitFor('HARNESS_RESULT', 90_000);
     await h.exited;
-    return executorLog(dir).filter((entry) => entry.event === 'start' && (entry.cmd ?? '').startsWith('work-')).map((entry) => entry.task);
+    return {
+      order: executorLog(dir).filter((entry) => entry.event === 'start' && (entry.cmd ?? '').startsWith('work-')).map((entry) => entry.task),
+      ms: Date.now() - started,
+    };
   }
-  const classicShortFirst = await classic(true);
-  const classicLongFirst = await classic(false);
-  const flowShortFirst = await flow3(true);
-  const flowLongFirst = await flow3(false);
-  observe('t4-critical-path', { classicShortFirst, classicLongFirst, flowShortFirst, flowLongFirst });
+  const classicShortFirst = await classic(true, 1);
+  const classicLongFirst = await classic(false, 1);
+  const flowShortFirst = await flow3(true, 1);
+  const flowLongFirst = await flow3(false, 1);
+  const classic2Short = []; const classic2Long = []; const flow2Short = []; const flow2Long = [];
+  for (let i = 0; i < 3; i++) {
+    classic2Short.push((await classic(true, 2)).ms);
+    classic2Long.push((await classic(false, 2)).ms);
+    flow2Short.push((await flow3(true, 2)).ms);
+    flow2Long.push((await flow3(false, 2)).ms);
+  }
+  observe('t4-critical-path', {
+    classicShortFirst, classicLongFirst, flowShortFirst, flowLongFirst,
+    concurrency2: {
+      classicShortFirst: { times: classic2Short, median: median(classic2Short) },
+      classicLongFirst: { times: classic2Long, median: median(classic2Long) },
+      flowShortFirst: { times: flow2Short, median: median(flow2Short) },
+      flowLongFirst: { times: flow2Long, median: median(flow2Long) },
+    },
+  });
+  for (const run of [classicShortFirst, classicLongFirst]) {
+    assert.equal(run.order[0], 'L1', 'classic must start the long chain first');
+    assert.ok(run.order.indexOf('L2') < run.order.indexOf('S'), 'the short task must not split L1 from L2');
+  }
+  assert.deepEqual(flowShortFirst.order, ['L1', 'L2', 'L3', 'S']);
+  assert.deepEqual(flowLongFirst.order, ['L1', 'L2', 'L3', 'S']);
+  assert.ok(classicShortFirst.ms > 0 && flowShortFirst.ms > 0);
 });
 
 // ---------------------------------------------------------------------------

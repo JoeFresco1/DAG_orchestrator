@@ -18,6 +18,7 @@ import { acceptanceIdentity, completionScope, evidenceFailure, evidenceArtifacts
 import { createCodexQuotaProbe, quotaSignal, QuotaUnavailable, type QuotaProbe, type QuotaReading } from './quota.js';
 import { repairBrief } from './progress.js';
 import { chainWaves, checkGraph, overlaps, promptFor } from './graph.js';
+import { remainingDepths } from '../graph.js';
 import { checkScriptCommands, commandMentionsPath, protectedRepairPath, repairDecision, transientProviderFailure } from './repair.js';
 import { testPause } from '../test-pause.js';
 
@@ -438,11 +439,16 @@ export class FlowRunner {
       }
     }
     const concurrency = Math.min(64, Math.max(1, this.opts.concurrency ?? this.state.settings.concurrency));
+    const remaining = remainingDepths(this.state, this.scope);
     const waves = chainWaves(this.state, this.scope).map(wave => {
       const nodes = wave.flat();
+      const queue = wave
+        .map((chain, index) => ({ chain, index, touches: [...new Set(chain.flatMap(id => this.state.tasks[id].node?.touches ?? []))] }))
+        .sort((a, b) => (remaining.get(b.chain[0]) ?? 0) - (remaining.get(a.chain[0]) ?? 0) || a.index - b.index)
+        .map(({ chain, touches }) => ({ chain, touches }));
       return {
         nodes, active: 0, previouslyDone: new Set(nodes.filter(id => this.state.tasks[id].status === 'completed')),
-        queue: wave.map(chain => ({ chain, touches: [...new Set(chain.flatMap(id => this.state.tasks[id].node?.touches ?? []))] })),
+        queue,
       };
     });
     type Wave = typeof waves[number];
