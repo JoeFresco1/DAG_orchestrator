@@ -3,7 +3,7 @@
 // merge-conflict detection.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, existsSync, writeFileSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   commitAll,
@@ -11,6 +11,7 @@ import {
   ensureIntegrationWorktree,
   git,
   mergeIntoIntegration,
+  reconcileRunWorktrees,
   removeWorktree,
   snapshotCommit,
   snapshotExcludes,
@@ -274,6 +275,35 @@ describe('worktree isolation', () => {
       removeWorktree(repo, t2.path);
       removeWorktree(repo, integration.path);
     } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('removes worktrees that contain a junction without following the link', async () => {
+    const repo = gitRepo();
+    const base = tempDir();
+    const sentinel = join(base, 'sentinel');
+    mkdirSync(sentinel, { recursive: true });
+    writeFileSync(join(sentinel, 'sentinel.txt'), 'DO-NOT-DELETE\n');
+    try {
+      // removeWorktree directly: the worktree holds a junction to the sentinel.
+      const task = createTaskWorktree(repo, 'run_jct', 't1', 'HEAD');
+      symlinkSync(sentinel, join(task.path, 'link'), 'junction');
+      removeWorktree(repo, task.path);
+      assert.equal(existsSync(task.path), false, 'worktree dir is fully removed');
+      assert.equal(existsSync(join(sentinel, 'sentinel.txt')), true, 'junction target survives');
+
+      // reconcileRunWorktrees: dead-run worktree with a junction is salvaged,
+      // removed, and the junction target is never touched.
+      const dead = createTaskWorktree(repo, 'run_jct2', 't1', 'HEAD');
+      writeFileSync(join(dead.path, 'work.txt'), 'agent work\n');
+      symlinkSync(sentinel, join(dead.path, 'link'), 'junction');
+      const res = await reconcileRunWorktrees(repo, 'run_jct2', {});
+      assert.equal(res.removed.length, 1, 'dead-run worktree removed');
+      assert.equal(existsSync(dead.path), false, 'reconciled worktree dir is fully removed');
+      assert.equal(existsSync(join(sentinel, 'sentinel.txt')), true, 'junction target survives reconcile');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
       rmSync(repo, { recursive: true, force: true });
     }
   });

@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync, type Dirent } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { testPause } from './test-pause.js';
@@ -408,26 +408,55 @@ export async function reconcileRunWorktrees(
 }
 
 /**
- * Remove a worktree with a long-path recursive delete only when git still
- * lists the path as one of its own (never nuke an unknown directory).
+ * Unlink symlink/junction entries without ever following them; recurse real
+ * directories only. A junction (warm cache) must never be recursed into by a
+ * recursive delete, or its target contents would be destroyed.
+ */
+export function unlinkLinks(root: string): void {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const p = join(root, entry.name);
+    try {
+      if (entry.isSymbolicLink()) rmSync(p, { force: true });
+      else if (entry.isDirectory()) unlinkLinks(p);
+    } catch {
+      // best effort
+    }
+  }
+}
+
+/**
+ * Remove a worktree with a long-path recursive delete only when it is one of
+ * our own (never nuke an unknown directory). Links are unlinked first so no
+ * recursive step can follow a junction into its target.
  */
 export function removeWorktree(repoDir: string, path: string): void {
-  const res = git(repoDir, ['worktree', 'remove', '--force', path]);
-  if (res.code !== 0 && existsSync(path)) {
-    // Only the long-path fallback: git gave up on a path it still lists as one
-    // of its own worktrees. Never recursively delete a directory git does not
-    // recognize as ours.
-    const listed = git(repoDir, ['worktree', 'list', '--porcelain']).stdout;
-    const known = listed
-      .split('\n')
-      .filter((l) => l.startsWith('worktree '))
-      .some((l) => samePath(l.slice('worktree '.length).trim(), path));
-    if (known) {
-      try {
-        rmSync(longPath(path), { recursive: true, force: true });
-      } catch {
-        // best effort
-      }
+  const listed = git(repoDir, ['worktree', 'list', '--porcelain']).stdout;
+  const known = listed
+    .split('\n')
+    .filter((l) => l.startsWith('worktree '))
+    .some((l) => samePath(l.slice('worktree '.length).trim(), path));
+  if (!known) {
+    // Not one of this repo's worktrees (unrelated directory, or already
+    // removed): leave it entirely alone.
+    git(repoDir, ['worktree', 'prune']);
+    return;
+  }
+  unlinkLinks(path);
+  git(repoDir, ['worktree', 'remove', '--force', path]);
+  if (existsSync(path)) {
+    // `git worktree remove` can exit 0 yet leave the directory behind when a
+    // junction was present; the pre-removal check above proved it is ours.
+    unlinkLinks(path);
+    try {
+      rmSync(longPath(path), { recursive: true, force: true });
+    } catch {
+      // best effort
     }
   }
   git(repoDir, ['worktree', 'prune']);
