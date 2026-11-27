@@ -76,6 +76,23 @@ test('zero, missing, interrupted and inconclusive evidence never passes; negativ
   assert.equal(repairDecision(f.run, { command: 'review', output: 'reviewer finding rejected: assertion incorrect', phase: 'integration' }).category, 'review');
 });
 
+test('evidence rules accept every real runner output format (captured verbatim)', () => {
+  const f = fixture();
+  // Real captures from the four runner shapes (captured verbatim by
+  // scripts/step0b-evidence.mjs): node --test spec reporter, node --test TAP,
+  // python -m pytest -q, python -m unittest. Every real format must be accepted.
+  const nodeSpec = '\u2714 adds (1.3876ms)\n\u2139 tests 1\n\u2139 suites 0\n\u2139 pass 1\n\u2139 fail 0\n\u2139 cancelled 0\n\u2139 skipped 0\n\u2139 todo 0\n\u2139 duration_ms 747.2567';
+  const nodeTap = "TAP version 13\n# Subtest: adds\nok 1 - adds\n  ---\n  duration_ms: 1.3002\n  type: 'test'\n  ...\n1..1\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 822.7041";
+  const pytestQ = '.                                                                        [100%]\n1 passed in 0.03s';
+  const unittest = '.\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK';
+  assert.equal(evidenceFailure('node --test mini.test.mjs', { exitCode: 0, output: nodeSpec }, {}, f.repo), undefined, 'node spec reporter is real executed-test evidence');
+  assert.equal(evidenceFailure('node --test --test-reporter=tap mini.test.mjs', { exitCode: 0, output: nodeTap }, {}, f.repo), undefined, 'node TAP reporter');
+  assert.equal(evidenceFailure('python -m pytest -q', { exitCode: 0, output: pytestQ }, {}, f.repo), undefined, 'pytest -q');
+  assert.equal(evidenceFailure('python -m unittest', { exitCode: 0, output: unittest }, {}, f.repo), undefined, 'python -m unittest');
+  // The zero-test safety property survives for the spec reporter too.
+  assert.ok(evidenceFailure('node --test mini.test.mjs', { exitCode: 0, output: '\u2139 tests 0\n\u2139 pass 0\n\u2139 fail 0' }, {}, f.repo), 'zero-test spec output stays inconclusive');
+});
+
 test('committed source mutation during acceptance invalidates all affected results', async () => {
   const f = fixture();
   const r = make(f, async (_task, ctx, cmd) => {
