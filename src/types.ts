@@ -405,6 +405,8 @@ export interface OrphanProcess {
   pid: number;
   /** OS process start time captured when recorded; null when unverifiable. */
   startTime: string | null;
+  /** Set only by the live spawn path in the current identity scheme. */
+  identitySource?: 'spawn';
   source: 'task' | 'investigation';
   ref: string;
   recordedAt: string;

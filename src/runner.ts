@@ -144,7 +144,7 @@ export interface ExecContext extends TokenContext {
   // True once the runner has recorded a kill reason for this task.
   aborted: () => boolean;
   // Persist the process id so a crashed run can later spot orphans.
-  setPid: (pid: number | null) => void;
+  setPid: (pid: number | null, child?: ChildProcess) => void;
   // Per-task working directory (worktree isolation); falls back to the
   // executor's default when undefined.
   cwd?: string;
@@ -367,7 +367,7 @@ export function shellExecutor(cwd?: string, spawnProcess: typeof spawn = spawn):
         reject(Object.assign(err as Error, { kind: 'spawn' as FailureKind }));
         return;
       }
-      ctx.setPid(child.pid ?? null);
+      ctx.setPid(child.pid ?? null, child);
       ctx.registerKill(() => killTree(child));
       // Keep a rolling window of the tail, never the head: verdicts and failure
       // reasons are at the end of the output, and a head-truncated transcript
@@ -1693,14 +1693,11 @@ export class DagRunner {
       },
       registerKill: (fn) => { if (currentPhase()) this.kills.set(task.id, fn); else fn(); },
       aborted: () => !currentPhase() || this.reasons.has(task.id),
-      setPid: (pid) => {
+      setPid: (pid, child) => {
         if (!currentPhase()) return;
         const prior = task.pid;
-        // The ledger query below can block for a moment; capture it first, then
-        // make pid + entry durable in one flush so a crash can never land in a
-        // window where a live worker's pid exists only in memory (recoverInterrupted
-        // backfills any entry a crash still outruns).
-        if (pid) recordOrphan(this.state, pid, 'task', task.id);
+        // Flush the PID now and the identity when the OS query completes.
+        if (pid) recordOrphan(this.state, pid, 'task', task.id, child, () => { this.persist(); this.flush(); });
         else clearOrphan(this.state, prior);
         task.pid = pid;
         this.persist();

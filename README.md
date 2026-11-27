@@ -224,11 +224,13 @@ harness produced each attempt.
 dag retry --id task_ab12cd34 --cascade  # retry a failure and its affected subtree
 dag retry-failed --cascade          # retry every failed branch
 dag resume                          # requeue work interrupted by a crash
-dag kill-orphans                    # reap processes left by a dead runner
-                                     # (resume reaps its own recorded pids by default;
-                                     #  pass --keep-orphans to opt out)
+dag kill-orphans                    # reap verified worker processes left by a dead runner
+                                     # (resume does this by default; --keep-orphans opts out)
 dag skip-blocked                    # deliberately converge past blocked work
 ```
+
+Automatic reaping requires a process identity captured by the worker's original runner.
+Older run files and interrupted identity captures may leave live processes for inspection.
 
 Failures keep their kind (`exit`, `spawn`, `timeout`, `stalled`, `review`,
 `merge`, `plan`, and more), exit code, and output tail. Recovery does not

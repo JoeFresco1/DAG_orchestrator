@@ -31,15 +31,16 @@ const alive = (pid: number): boolean => {
   try { process.kill(pid, 0); return true; } catch { return false; }
 };
 
-function crashedRun(): { run: ReturnType<typeof newRun>; file: string; pid: number; taskId: string } {
+function crashedRun(attestSpawn = false) {
   const dir = tempDir();
   const run = newRun('orphan-ledger');
   const task = addTask(run, { title: 'interrupted', spec: '', cmd: 'work' });
-  const { pid } = sleeper();
+  const { pid, child } = sleeper();
   task.status = 'running';
   task.pid = pid;
   task.startedAt = new Date().toISOString();
   const file = join(dir, 'run.json');
+  if (attestSpawn) recordOrphan(run, pid, 'task', task.id, child);
   saveRun(run, file);
   return { run, file, pid, taskId: task.id };
 }
@@ -48,9 +49,9 @@ test('orphan ledger persists pid + start time and killOrphans kills only validat
   const dir = tempDir();
   const file = join(dir, 'run.json');
   const run = newRun('ledger');
-  const { pid } = sleeper();
+  const { pid, child } = sleeper();
   try {
-    recordOrphan(run, pid, 'task', 'task_x');
+    recordOrphan(run, pid, 'task', 'task_x', child);
     const entry = run.orphanLedger.find((e) => e.pid === pid);
     assert.ok(entry, 'recorded in the run-level ledger');
     const settle = Date.now() + 5_000;
@@ -71,10 +72,12 @@ test('orphan ledger persists pid + start time and killOrphans kills only validat
 
 test('a recycled pid with a different start time is never killed', async () => {
   const run = newRun('recycle');
-  const { pid } = sleeper();
+  const { pid, child } = sleeper();
   try {
-    recordOrphan(run, pid, 'task', 'task_x');
-    run.orphanLedger.find((e) => e.pid === pid)!.startTime = '1'; // simulate recycling
+    recordOrphan(run, pid, 'task', 'task_x', child);
+    const entry = run.orphanLedger.find((e) => e.pid === pid)!;
+    entry.identitySource = 'spawn';
+    entry.startTime = '1'; // simulate a previously established identity
     const killed = killOrphans(run);
     assert.equal(alive(pid), true, 'innocent process that reused the pid survives');
     assert.equal(killed.find((k) => k.pid === pid)?.killed, false);
@@ -84,7 +87,23 @@ test('a recycled pid with a different start time is never killed', async () => {
   }
 });
 
-test('legacy task pids are backfilled into the ledger at recovery and reaped', async () => {
+test('legacy non-null start times have no spawn attestation and remain report-only', () => {
+  const run = newRun('legacy-identity');
+  const { pid } = sleeper();
+  try {
+    const startTime = processStartTime(pid);
+    assert.ok(startTime);
+    run.orphanLedger.push({ pid, startTime, source: 'task', ref: 'task_x', recordedAt: new Date().toISOString() });
+    const result = killOrphans(run);
+    assert.equal(result.find(entry => entry.pid === pid)?.killed, false);
+    assert.equal(alive(pid), true);
+    assert.ok(run.orphanLedger.some(entry => entry.pid === pid));
+  } finally {
+    if (alive(pid)) killPid(pid);
+  }
+});
+
+test('legacy task pids are retained for inspection and never adopted from the current PID owner', async () => {
   const { file, pid, taskId } = crashedRun();
   try {
     const reloaded = loadRun(file);
@@ -93,17 +112,21 @@ test('legacy task pids are backfilled into the ledger at recovery and reaped', a
     assert.equal(reloaded.tasks[taskId].pid, null, 'task pid is still cleared');
     assert.ok(reloaded.orphanLedger.some((e) => e.pid === pid), 'pid is not forgotten: it lives in the ledger');
     const killed = killOrphans(reloaded);
-    assert.equal(killed.find((k) => k.pid === pid)?.killed, true);
-    assert.equal(alive(pid), false);
+    assert.equal(killed.find((k) => k.pid === pid)?.killed, false);
+    assert.equal(alive(pid), true, 'unknown historical process remains untouched');
+    assert.ok(reloaded.orphanLedger.some((e) => e.pid === pid), 'unknown live entry stays reportable');
   } finally {
     if (alive(pid)) killPid(pid);
   }
 });
 
 test('kept orphans stay in the ledger and are reapable by a later kill-orphans', async () => {
-  const { file, pid } = crashedRun();
+  const { file, pid } = crashedRun(true);
   try {
+    const deadline = Date.now() + 10_000;
+    while (!loadRun(file).orphanLedger[0]?.startTime && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
     const reloaded = loadRun(file);
+    assert.ok(reloaded.orphanLedger[0]?.startTime, 'attestation is durable before the simulated crash');
     recoverInterrupted(reloaded); // the keep-orphans resume collects but does not kill
     saveRun(reloaded, file);
     assert.equal(alive(pid), true, 'orphan survives the keep-orphans resume');

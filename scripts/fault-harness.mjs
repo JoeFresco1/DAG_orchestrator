@@ -82,7 +82,7 @@ const executor = async (task, ctx, command) => {
       child.unref();
       if (child.pid) {
         writeFileSync(join(config.logDir, `pid-${task.id}.txt`), String(child.pid));
-        ctx.setPid?.(child.pid);
+        ctx.setPid?.(child.pid, child);
         marker(`WORKER_STARTED ${task.id} ${child.pid}`);
       }
       await new Promise((done) => child.on('close', done));

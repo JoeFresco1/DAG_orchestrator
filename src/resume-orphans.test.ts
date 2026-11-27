@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { join } from 'node:path';
-import { addTask, killPid, newRun, saveRun } from './store.js';
+import { addTask, killPid, loadRun, newRun, recordOrphan, saveRun } from './store.js';
 import { resumeCmd } from './commands/run.js';
 import { tempDir } from './test-helpers.js';
 
@@ -31,21 +31,35 @@ async function settlesDead(pid: number, timeoutMs = 5_000): Promise<boolean> {
   return !alive(pid);
 }
 
-function crashedRunWithOrphan(): { file: string; pid: number } {
+async function crashedRunWithOrphan(): Promise<{ file: string; pid: number; child: ChildProcess }> {
   const dir = tempDir();
   const run = newRun('resume-orphans');
   const task = addTask(run, { title: 'interrupted', spec: '', cmd: 'work' });
-  const { pid } = orphanSleeper();
+  const { pid, child } = orphanSleeper();
   task.status = 'running';
   task.pid = pid;
   task.startedAt = new Date().toISOString();
   const file = join(dir, 'run.json');
   saveRun(run, file);
-  return { file, pid };
+  try {
+    recordOrphan(run, pid, 'task', task.id, child);
+    saveRun(run, file);
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      const saved = loadRun(file);
+      const entry = saved.orphanLedger.find((candidate) => candidate.pid === pid);
+      if (entry?.identitySource === 'spawn' && entry.startTime) return { file, pid, child };
+      await new Promise((done) => setTimeout(done, 25));
+    }
+    assert.fail(`timed out waiting for durable spawn identity for orphan pid ${pid}`);
+  } catch (error) {
+    if (alive(pid)) killPid(pid);
+    throw error;
+  }
 }
 
 test('dag resume reaps recorded orphans by default', async () => {
-  const { file, pid } = crashedRunWithOrphan();
+  const { file, pid } = await crashedRunWithOrphan();
   try {
     resumeCmd(['--file', file]);
     assert.equal(await settlesDead(pid), true, 'default resume kills the recorded orphan');
@@ -55,7 +69,7 @@ test('dag resume reaps recorded orphans by default', async () => {
 });
 
 test('dag resume --keep-orphans leaves the orphans alone', async () => {
-  const { file, pid } = crashedRunWithOrphan();
+  const { file, pid } = await crashedRunWithOrphan();
   try {
     resumeCmd(['--file', file, '--keep-orphans']);
     await new Promise((done) => setTimeout(done, 500));
