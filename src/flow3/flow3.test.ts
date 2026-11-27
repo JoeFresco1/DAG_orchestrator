@@ -389,6 +389,22 @@ test('one advisory call can fail without gating worker dispatch or acceptance', 
   assert.equal(f.run.flowState?.advisory?.status, 'warning');
 });
 
+test('advisory review is opt-in: no advisory runs without an explicit advisoryCommand', async () => {
+  // The node cmd is inferable as a real harness command (opencode). Without an
+  // explicit advisoryCommand the advisory must not spend that agent command.
+  const f = fixture([node('a', [], { cmd: 'opencode run --auto dummy' })]);
+  let advisoryCalls = 0;
+  const r = runner(f, async (_task, ctx, _cmd) => {
+    if (ctx.env?.DAG_PHASE === 'advisory') { advisoryCalls++; return ok; }
+    if (ctx.env?.DAG_PHASE === 'work') writeFileSync(join(ctx.cwd!, 'a.txt'), 'a');
+    return ok;
+  });
+  await r.start();
+  assert.equal(advisoryCalls, 0, 'no advisory invocation without explicit opt-in');
+  assert.equal(f.run.flowState?.advisory, undefined, 'no advisory state is recorded');
+  assert.equal(r.result?.flow3?.passed, true);
+});
+
 test('a checkpoint failure creates a targeted fix node and reruns the real check', async () => {
   const f = fixture([node('a')], { repairCommand: 'repair', repairRounds: 2 });
   let repaired = false, workCalls = 0;

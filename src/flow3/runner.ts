@@ -1797,8 +1797,10 @@ export class FlowRunner {
   }
   private startAdvisory(): void {
     if (this.stopped()) return;
-    const command = this.settings.advisoryCommand ?? planAttempt(this.state.settings.harnessChain, 1)?.harness.cmd ??
-      Object.values(this.state.tasks).map(task => planAttempt(task.harnessChain, 1)?.harness.cmd ?? inferHarnessForCmd(task.cmd)?.cmd).find(Boolean);
+    // Advisory review is opt-in: only an explicit advisoryCommand enables it.
+    // Inferring a real agent command here spent one agent invocation per run
+    // and always hit the advisory timeout before the agent could answer.
+    const command = this.settings.advisoryCommand;
     if (!command || this.state.flowState!.advisory) return;
     this.state.flowState!.advisory = { status: 'started' }; this.save();
     const task = this.control('advisory plan review', 'Read-only advisory review. Identify oversized nodes, suspicious ordering or edges, and concrete proposed corrections. Do not edit files or run expensive checks. Execution is already starting.\n' + JSON.stringify([...this.scope].map(id => ({ id, deps: this.state.tasks[id].deps, ...this.state.tasks[id].node }))));
