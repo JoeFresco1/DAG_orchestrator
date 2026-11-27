@@ -242,10 +242,12 @@ export function resumeCmd(argv: string[]): void {
   const run = loadRun(file);
   const recovery = recoverInterrupted(run);
   saveRun(run, file);
-  if (has(argv, 'kill-orphans')) {
+  // Reaping is on by default here too, matching `dag run` and the CLI help;
+  // --keep-orphans opts out. --kill-orphans stays as an explicit spelling.
+  if (!has(argv, 'keep-orphans') || has(argv, 'kill-orphans')) {
     const killed = killOrphans(run, recovery.orphanPids);
     saveRun(run, file);
-    console.log(`killed ${killed.filter((k) => k.killed).length} orphan process(es)`);
+    if (killed.length > 0) console.log(`killed ${killed.filter((k) => k.killed).length} orphan process(es)`);
   }
   if (recovery.requeued.length === 0) {
     emit(argv, recovery, () => 'nothing to recover');
@@ -254,7 +256,7 @@ export function resumeCmd(argv: string[]): void {
       const lines = [
         `requeued ${recovery.requeued.length} interrupted task(s): ${recovery.requeued.join(', ')}`,
       ];
-      if (recovery.orphanPids.length > 0) {
+      if (recovery.orphanPids.length > 0 && has(argv, 'keep-orphans')) {
         lines.push(
           `possible orphan pid(s): ${recovery.orphanPids.join(', ')} — run 'dag kill-orphans' to kill them`,
         );

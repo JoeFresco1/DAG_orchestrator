@@ -188,10 +188,9 @@ Or single project: `dag serve --open`.
 
 ```bash
 dag serve --auto-resume --kill-orphans   # recover + start, no clicking
-dag resume                               # just requeue interrupted tasks
-dag kill-orphans                         # reap processes from a dead run
-                                         # resume reaps pids recorded by the dead run by default;
-                                         # --keep-orphans opts out
+dag resume                               # requeue interrupted tasks and reap recorded
+                                         # orphan pids by default (--keep-orphans opts out)
+dag kill-orphans                         # reap processes from a dead run without resuming
 ```
 
 ## Schedule runs (A first, then B)
