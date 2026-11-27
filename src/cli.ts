@@ -89,7 +89,8 @@ usage: dag <cmd> [flags]
       [--review-rounds N] [--repair-rounds N] [--retries N] [--timeout SEC]
       [--silence SEC]
                                bulk edit harness / planner / reviewer / repair
-  resume                       requeue tasks interrupted by a crash/restart
+  resume                       requeue tasks interrupted by a crash/restart and
+                               reap recorded orphan pids (--keep-orphans opts out)
   recover-checkpoint --file F --checkpoint JOURNAL [--events F] [--receipts DIR]
                                restore a damaged sidecar from a matching checkpoint and verified history
   skip-blocked                 mark blocked/gated tasks skipped so the run converges
