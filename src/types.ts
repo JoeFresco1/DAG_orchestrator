@@ -400,12 +400,25 @@ export const DEFAULT_SETTINGS: RunSettings = {
   mergeRounds: 2,
 };
 
+/** A child process recorded at spawn so crash recovery can reap it safely. */
+export interface OrphanProcess {
+  pid: number;
+  /** OS process start time captured when recorded; null when unverifiable. */
+  startTime: string | null;
+  source: 'task' | 'investigation';
+  ref: string;
+  recordedAt: string;
+}
+
 export interface Run {
   flowState?: import('./flow3/contracts.js').FlowState;
   reviewCircuits?: import('./review-protocol.js').AdapterCircuits;
   executionPolicy?: import('./execution-policy.js').ExecutionPolicySnapshot;
   planning?: import('./planning/contracts.js').CompiledPlanning;
   planningState?: import('./planning/contracts.js').PlanningState;
+  // Run-level ledger of child pids with their process start times: kept orphans
+  // stay reapable across resumes, and no kill happens on pid alone.
+  orphanLedger: OrphanProcess[];
   storageVersion: number;
   id: string;
   objective: string;

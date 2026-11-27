@@ -55,11 +55,13 @@ import {
   acquireLock,
   attemptLogPath,
   atomicWriteJson,
+  clearOrphan,
   heartbeatPath,
   killOrphans,
   lockHeldBy,
   logEvent,
   recoverInterrupted,
+  recordOrphan,
   runPaths,
   skipBlocked,
   skipGated,
@@ -1693,8 +1695,16 @@ export class DagRunner {
       aborted: () => !currentPhase() || this.reasons.has(task.id),
       setPid: (pid) => {
         if (!currentPhase()) return;
+        const prior = task.pid;
+        // The ledger query below can block for a moment; capture it first, then
+        // make pid + entry durable in one flush so a crash can never land in a
+        // window where a live worker's pid exists only in memory (recoverInterrupted
+        // backfills any entry a crash still outruns).
+        if (pid) recordOrphan(this.state, pid, 'task', task.id);
+        else clearOrphan(this.state, prior);
         task.pid = pid;
         this.persist();
+        this.flush();
       },
       cwd: worktreePath,
       planFile,

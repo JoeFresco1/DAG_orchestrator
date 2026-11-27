@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlin
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { addTask, acquireLock, attemptLogPath, atomicWriteJson, heartbeatPath, killOrphans, lockHeldBy, logEvent, recoverInterrupted, runPaths, skipBlocked, skipGated } from '../store.js';
+import { addTask, acquireLock, attemptLogPath, atomicWriteJson, clearOrphan, heartbeatPath, killOrphans, lockHeldBy, logEvent, recoverInterrupted, recordOrphan, runPaths, skipBlocked, skipGated } from '../store.js';
 import { commitAll, createTaskWorktree, ensureIntegrationWorktree, git, isGitRepo, reconcileRunWorktrees, removeWorktree, snapshotCommit, snapshotExcludes } from '../git-worktree.js';
 import { depsMet, describeDeps, gateBlocks, transitiveDepSet } from '../graph.js';
 import { planAttempt } from '../harness-chain.js';
@@ -1126,7 +1126,10 @@ export class FlowRunner {
       },
       registerKill: fn => { kill = fn; if (finished) killOnce(); },
       aborted: () => finished,
-      setPid: pid => { if (!finished) { observed.pid = pid; tokens.setPid?.(pid); this.save(); } },
+      setPid: pid => { if (!finished) {
+        if (pid) recordOrphan(this.state, pid, 'task', observed.id); else clearOrphan(this.state, observed.pid);
+        observed.pid = pid; tokens.setPid?.(pid); this.save();
+      } },
     };
     let status = 'pass';
     const execution = Promise.resolve().then(() => this.opts.executor(task, context, command)).finally(() => { settled = true; });
@@ -1556,7 +1559,11 @@ export class FlowRunner {
       const task = this.control(`Investigate ${owner}`, spec);
       if (work) { task.model = work.task.model; task.variant = work.task.variant; }
       this.event('note', null, `Last-resort investigation ${key}: ${owner}; existing repair allowance only`);
-      await this.phase(task, 'investigate', harness, workspace.path, worker, task, { reviewOutputFile: outputFile, setPid: pid => { record.pid = pid; } });
+      await this.phase(task, 'investigate', harness, workspace.path, worker, task, { reviewOutputFile: outputFile,
+        setPid: pid => {
+          if (pid) recordOrphan(this.state, pid, 'investigation', key); else clearOrphan(this.state, record.pid ?? null);
+          record.pid = pid;
+        } });
       if (worker.tainted || this.stopped()) throw Error('Investigation interrupted; diagnosis cannot authorize repair');
       if (git(workspace.path, ['rev-parse', 'HEAD']).stdout !== commit || baseline !== hash(JSON.stringify([...snapshot(workspace.path)]))) throw Error('Read-only investigation changed its source snapshot');
       if (before !== hash(JSON.stringify([...snapshot(cwd)])) || this.identity(cwd, [command]).digest !== identity.digest) throw Error('Investigation source or acceptance authority changed');
