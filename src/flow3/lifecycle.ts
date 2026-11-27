@@ -65,13 +65,13 @@ export function evidenceFailure(command: string, result: ExecOutcome, settings: 
   const testCommand = /\b(?:pytest|vitest|jest|mocha)\b|\bnode\b.*--test|\b(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b/.test(expandedCommand);
   if (lines.some(line => /^not ok \d+\b/i.test(line)) || lines.some(line => /^# fail [1-9]\d*\b/i.test(line)) || testCommand && lines.some(line => /^(?:(?:Tests?|Test Suites):?\s*)?[1-9]\d* (?:failing|failed)\b/i.test(line) || /^=+.*\b[1-9]\d* failed\b/i.test(line))) return 'Check reported failed tests despite a zero exit code';
   if (lines.some(line => /^(?:(?:Tests?|Test Suites):?\s*)?0 (?:passing|passed)\b/i.test(line))) return 'Zero executed passing tests; acceptance is inconclusive';
-  if (/^# pass 0\b/im.test(diagnostics) && /^# fail 0\b/im.test(diagnostics)) return 'Zero executed passing or failing tests; skipped/todo checks do not establish acceptance';
+  if (/^(?:#|\u2139) pass 0\b/im.test(diagnostics) && /^(?:#|\u2139) fail 0\b/im.test(diagnostics)) return 'Zero executed passing or failing tests; skipped/todo checks do not establish acceptance';
   if (lines.some(line => /^(?:(?:result|outcome|status|DAG_CHECK_OUTCOME)\s*:\s*)?(?:inconclusive|cancelled|canceled|interrupted|missing required evidence)\b/i.test(line) ||
     /^(?:#\s*)?(?:no (?:tests?|test files?) (?:(?:were|was) )?(?:found|collected|ran|executed)|0 tests?\b|tests?\s*[:=]?\s*0\b)/i.test(line) && !/\b0 (?:failed|skipped)\b/i.test(line) ||
     /^(?:Tests?|Test Files):?.*\b0 total\b/i.test(line) ||
     /^=+\s*no tests? (?:ran|collected)\b/i.test(line) ||
     /^# (?:cancelled|canceled) [1-9]\d*\b/i.test(line))) return 'Check did not establish conclusive evidence: ' + output.slice(-1000);
-  if (testCommand && !/(?:\b[1-9]\d*\s+(?:passed|passing|tests?)\b|\btests?\s*[:=]\s*[1-9]\d*|^# tests [1-9]\d*)/im.test(diagnostics)) return 'Missing executed-test evidence; test check is inconclusive';
+  if (testCommand && !/(?:\b[1-9]\d*\s+(?:passed|passing|tests?)\b|\btests?\s*[:=]\s*[1-9]\d*|^# tests [1-9]\d*|^\u2139 (?:tests|pass) [1-9]\d*)/im.test(diagnostics)) return 'Missing executed-test evidence; test check is inconclusive';
   for (const path of settings.requiredEvidence?.[command] ?? []) {
     const file = join(root, path);
     if (!existsSync(file) || !lstatSync(file).isFile() || !lstatSync(file).size) return `Missing required evidence: ${path}`;
