@@ -8,7 +8,7 @@
 // append-only event log, and the task/graph operations the CLI and viewer call.
 // ---------------------------------------------------------------------------
 import { randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   appendFileSync,
   closeSync,
@@ -552,6 +552,7 @@ function stateContentOf(run: Run) {
     executionPolicy: run.executionPolicy,
     reviewCircuits: run.reviewCircuits,
     flowState: run.flowState,
+    orphanLedger: run.orphanLedger,
     tasks,
   };
 }
@@ -578,6 +579,7 @@ export function newRun(objective: string): Run {
     settings: { ...DEFAULT_SETTINGS },
     tasks: {},
     events: [],
+    orphanLedger: [],
   };
 }
 
@@ -601,6 +603,7 @@ interface StoredState {
   reviewCircuits?: Run['reviewCircuits'];
   executionPolicy?: Run['executionPolicy'];
   planningState?: Run['planningState'];
+  orphanLedger?: Run['orphanLedger'];
   updatedAt?: string;
   rev?: number;
   eventSeq?: number;
@@ -702,6 +705,7 @@ export function loadRun(file: string): Run {
   run.executionPolicy = state?.executionPolicy;
   run.reviewCircuits = state?.reviewCircuits;
   run.flowState = state?.flowState;
+  run.orphanLedger = state?.orphanLedger ?? [];
 
   let index = 0;
   for (const [id, raw] of Object.entries(def.tasks ?? {})) {
@@ -795,6 +799,7 @@ export function restoreRunCheckpoint(
   run.executionPolicy = checkpoint.executionPolicy;
   run.reviewCircuits = checkpoint.reviewCircuits;
   run.flowState = checkpoint.flowState;
+  run.orphanLedger = checkpoint.orphanLedger ?? [];
   run.events = Array.isArray(checkpoint.events) ? checkpoint.events.slice(-EVENT_RING_LIMIT) : [];
 
   let index = 0;
@@ -1170,9 +1175,17 @@ export interface RecoveryResult {
 export function recoverInterrupted(run: Run): RecoveryResult {
   const requeued: string[] = [];
   const orphanPids: number[] = Object.values(run.flowState?.investigations ?? {}).flatMap(i => i.pid ? [i.pid] : []);
+  // Orphan pids are not forgotten: they move into the run-level ledger with
+  // their process start time so a later kill-orphans can still reap them.
+  for (const [key, investigation] of Object.entries(run.flowState?.investigations ?? {})) {
+    if (investigation.pid) recordOrphan(run, investigation.pid, 'investigation', key);
+  }
   for (const task of Object.values(run.tasks)) {
     if (task.status !== 'running') continue;
-    if (task.pid) orphanPids.push(task.pid);
+    if (task.pid) {
+      orphanPids.push(task.pid);
+      recordOrphan(run, task.pid, 'task', task.id);
+    }
     task.pid = null;
     task.status = 'pending';
     task.failureKind = 'interrupted';
@@ -1189,9 +1202,13 @@ export function recoverInterrupted(run: Run): RecoveryResult {
 // holds the file lock, so a caller that got past `guard` owns the file and any
 // 'running' task is a leftover from a crashed process.
 export function orphanedPids(run: Run): number[] {
-  return [...Object.values(run.tasks)
-    .filter((t) => t.pid !== null)
-    .map((t) => t.pid as number), ...Object.values(run.flowState?.investigations ?? {}).flatMap(i => i.pid ? [i.pid] : [])];
+  return [...new Set([
+    ...run.orphanLedger.map((e) => e.pid),
+    ...Object.values(run.tasks)
+      .filter((t) => t.pid !== null)
+      .map((t) => t.pid as number),
+    ...Object.values(run.flowState?.investigations ?? {}).flatMap(i => i.pid ? [i.pid] : []),
+  ])];
 }
 
 // Kill a worker and its descendants. Detached workers spawn their own process
@@ -1215,38 +1232,117 @@ export function killPid(pid: number): boolean {
   }
 }
 
-// Reap processes left behind by a crashed run. Returns per-pid outcomes so the
-// caller can report what was actually found and killed.
+/** OS start time of a live process; proves a pid still belongs to our child. */
+export function processStartTime(pid: number): string | null {
+  try {
+    const res = process.platform === 'win32'
+      ? spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
+          `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()`],
+          { encoding: 'utf8', windowsHide: true, timeout: 10_000 })
+      : spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)],
+          { encoding: 'utf8', windowsHide: true, timeout: 10_000 });
+    const out = (res.stdout ?? '').trim();
+    return res.status === 0 && out ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+// Non-blocking capture: patches the ledger entry when the OS query lands. The
+// spawn path must never block on process inspection (it delays pid persistence
+// and perturbs load-sensitive callers); the rare recovery/kill paths backfill
+// synchronously instead.
+function captureStartTimeAsync(run: Run, pid: number): void {
+  try {
+    const [cmd, args] = process.platform === 'win32'
+      ? ['powershell', ['-NoProfile', '-NonInteractive', '-Command',
+          `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()`]]
+      : ['ps', ['-o', 'lstart=', '-p', String(pid)]];
+    const child = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    child.stdout?.on('data', (chunk) => { out += chunk; });
+    child.on('error', () => undefined);
+    child.on('close', () => {
+      const entry = run.orphanLedger.find((e) => e.pid === pid);
+      const value = out.trim();
+      if (entry && !entry.startTime && value) entry.startTime = value;
+    });
+  } catch {
+    // best effort: the kill path backfills synchronously
+  }
+}
+
+function pidAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+
+/** Record a child pid; the start time is captured without blocking the caller. */
+export function recordOrphan(run: Run, pid: number, source: 'task' | 'investigation', ref: string): void {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return;
+  const existing = run.orphanLedger.find((e) => e.pid === pid);
+  if (existing) {
+    if (existing.startTime === null) captureStartTimeAsync(run, pid);
+    return;
+  }
+  run.orphanLedger.push({ pid, startTime: null, source, ref, recordedAt: new Date().toISOString() });
+  captureStartTimeAsync(run, pid);
+}
+
+export function clearOrphan(run: Run, pid: number | null): void {
+  if (!pid) return;
+  run.orphanLedger = run.orphanLedger.filter((e) => e.pid !== pid);
+}
+
+// Reap processes left behind by a crashed run. Every kill is validated against
+// the ledger's recorded process start time: a pid alone is never enough
+// (Windows recycles pids quickly). Entries are cleared on confirmed death.
 export function killOrphans(run: Run, recovered: number[] = []): { pid: number; killed: boolean }[] {
   const out: { pid: number; killed: boolean }[] = [];
-  const seen = new Set<number>();
-  for (const investigation of Object.values(run.flowState?.investigations ?? {})) {
-    if (!investigation.pid || seen.has(investigation.pid)) continue;
-    const pid = investigation.pid, killed = killPid(pid);
-    seen.add(pid);
-    investigation.pid = null;
-    out.push({ pid, killed });
-    logEvent(run, 'note', null, `investigation orphan pid ${pid}: ${killed ? 'killed' : 'not found'}`);
+  // Legacy/state pids join the ledger first so every kill path validates the
+  // same way, and kept orphans stay reapable across resumes.
+  for (const [key, investigation] of Object.entries(run.flowState?.investigations ?? {})) {
+    if (investigation.pid) recordOrphan(run, investigation.pid, 'investigation', key);
   }
   for (const task of Object.values(run.tasks)) {
-    if (task.pid === null || seen.has(task.pid)) continue;
-    const pid = task.pid;
-    const killed = killPid(pid);
-    // Forget the pid: on Windows they are recycled quickly, and a stale entry
-    // would let a later kill-orphans tree-kill an unrelated process.
-    seen.add(pid);
-    task.pid = null;
-    out.push({ pid, killed });
-    logEvent(run, 'note', task.id, `orphan pid ${pid}: ${killed ? 'killed' : 'not found'}`);
+    if (task.pid) recordOrphan(run, task.pid, 'task', task.id);
   }
-  // recoverInterrupted forgets the pid before reaping, so callers pass the
-  // pids it observed. Reaping is scoped to this run's own records.
-  for (const pid of recovered) {
-    if (!Number.isSafeInteger(pid) || pid <= 0 || seen.has(pid)) continue;
+  for (const pid of recovered) recordOrphan(run, pid, 'task', 'recovered');
+  const forgetPid = (pid: number): void => {
+    for (const task of Object.values(run.tasks)) if (task.pid === pid) task.pid = null;
+    for (const investigation of Object.values(run.flowState?.investigations ?? {})) if (investigation.pid === pid) investigation.pid = null;
+    clearOrphan(run, pid);
+  };
+  for (const entry of [...run.orphanLedger]) {
+    const { pid } = entry;
+    const where = entry.source === 'task' && entry.ref !== 'recovered' ? entry.ref : null;
+    if (!pidAlive(pid)) {
+      forgetPid(pid);
+      out.push({ pid, killed: false });
+      logEvent(run, 'note', where, `orphan pid ${pid}: not found`);
+      continue;
+    }
+    const observed = processStartTime(pid);
+    // Rare path: backfill a start time the async capture has not landed yet, so
+    // validation always compares two real observations before any kill.
+    if (!entry.startTime) entry.startTime = observed;
+    if (!entry.startTime || !observed || observed !== entry.startTime) {
+      if (entry.startTime) {
+        // Our process is confirmed dead and the pid now belongs to someone
+        // else: drop the stale record and never touch the new owner.
+        forgetPid(pid);
+        out.push({ pid, killed: false });
+        logEvent(run, 'note', where, `orphan pid ${pid}: left alone (pid recycled to another process)`);
+      } else {
+        // Start time unverifiable: never kill on pid alone; keep for inspection.
+        out.push({ pid, killed: false });
+        logEvent(run, 'note', where, `orphan pid ${pid}: left alone (start time unverifiable)`);
+      }
+      continue;
+    }
     const killed = killPid(pid);
-    seen.add(pid);
+    forgetPid(pid);
     out.push({ pid, killed });
-    logEvent(run, 'note', null, `recovered orphan pid ${pid}: ${killed ? 'killed' : 'not found'}`);
+    logEvent(run, 'note', where, `orphan pid ${pid}: ${killed ? 'killed' : 'not found'}`);
   }
   touch(run);
   return out;
