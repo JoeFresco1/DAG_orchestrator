@@ -7,7 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { DagRunner, shellExecutor, type Executor } from '../runner.js';
 import { gitRepo } from '../test-helpers.js';
 import { git } from '../git-worktree.js';
-import { killOrphans, killPid, loadRun, orphanedPids, recoverInterrupted, retryTask, saveRun } from '../store.js';
+import { killOrphans, killPid, loadRun, orphanedPids, recoverInterrupted, recordOrphan, retryTask, saveRun } from '../store.js';
 import { compileFlowPlan } from './graph.js';
 import { validateFlowSettings, type FlowSettings } from './contracts.js';
 
@@ -314,6 +314,11 @@ test('investigator processes use existing durable orphan inspection and cleanup'
     f.run.flowState = { version: 3, repairRound: 0, checkpoints: [], issues: [], investigations: {
       claimed: { status: 'started', fingerprint: 'failure', command: 'agent', task: 'amount', source: 'source', at: new Date().toISOString(), outputFile: join(f.cwd, 'response.json'), pid },
     } };
+    recordOrphan(f.run, pid, 'investigation', 'claimed', child);
+    const entry = f.run.orphanLedger.find(item => item.pid === pid)!;
+    const deadline = Date.now() + 5_000;
+    while (!entry.startTime && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.ok(entry.startTime && entry.identitySource === 'spawn', 'live child identity is attested before recovery');
     saveRun(f.run, f.file); f.run = loadRun(f.file);
     assert.deepEqual(orphanedPids(f.run), [pid]);
     assert.deepEqual(recoverInterrupted(f.run).orphanPids, [pid]);

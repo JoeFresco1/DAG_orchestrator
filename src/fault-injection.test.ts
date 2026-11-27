@@ -4,18 +4,36 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DagRunner, type Executor } from './runner.js';
-import { createTaskWorktree, ensureIntegrationWorktree, git } from './git-worktree.js';
-import { addTask, loadRun, newRun, runPaths, saveRun } from './store.js';
+import { createTaskWorktree, ensureIntegrationWorktree, git as runGit } from './git-worktree.js';
+import { addTask, loadRun, newRun, recordOrphan, runPaths, saveRun } from './store.js';
 import { compileFlowPlan } from './flow3/graph.js';
 import { gitRepo, tempDir } from './test-helpers.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const HOST_CHECKOUT = realpathSync(ROOT);
 const OUT = join(ROOT, 'output', 'fault-injection');
 mkdirSync(OUT, { recursive: true });
+
+// These tests intentionally run git in disposable repositories and worktrees.
+// A missing cwd must fail here instead of letting spawnSync inherit the host
+// checkout as its working directory.
+function git(dir: string | null | undefined, args: string[]) {
+  assert.ok(typeof dir === 'string' && dir.trim().length > 0, `git cwd is required for: ${args.join(' ')}`);
+  assert.ok(existsSync(dir), `git cwd does not exist: ${dir}`);
+  assert.ok(statSync(dir).isDirectory(), `git cwd is not a directory: ${dir}`);
+  assert.notEqual(realpathSync(dir), HOST_CHECKOUT, 'fault injection cannot run git in the host checkout');
+  return runGit(dir, args);
+}
+
+test('fault injection git commands require an explicit fixture checkout', () => {
+  const args = ['rev-parse', '--show-toplevel'];
+  assert.throws(() => git(undefined, args), /git cwd is required/);
+  assert.throws(() => git(ROOT, args), /host checkout/);
+});
 
 function observe(name: string, value: unknown): void {
   writeFileSync(join(OUT, `${name}.json`), JSON.stringify(value, null, 2));
@@ -102,6 +120,25 @@ function executorLog(logDir: string): Array<{ event: string; task: string; cmd?:
 }
 function workStarts(logDir: string): number {
   return executorLog(logDir).filter((entry) => entry.event === 'start' && (entry.cmd ?? '').startsWith('work-')).length;
+}
+
+async function waitForAttestedWorkers(file: string, workers: Array<{ task: string; pid: number }>, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const run = loadRun(file);
+    const attested = workers.map((worker) => {
+      const entry = run.orphanLedger.find((candidate) => candidate.pid === worker.pid);
+      return entry?.identitySource === 'spawn' && entry.source === 'task' && entry.ref === worker.task && entry.startTime
+        ? { ...worker, startTime: entry.startTime }
+        : null;
+    });
+    if (attested.every((entry) => entry !== null)) return attested;
+    if (Date.now() >= deadline) {
+      const missing = workers.filter((_, index) => attested[index] === null).map(({ pid }) => pid);
+      assert.fail(`timed out waiting for durable spawn identity for worker pids: ${missing.join(', ')}`);
+    }
+    await new Promise((done) => setTimeout(done, 25));
+  }
 }
 
 function flowRun(nodes: unknown[], settings: Record<string, unknown> = {}) {
@@ -304,6 +341,10 @@ test('T1d lean: crash after publication but before receipt finalization reconcil
   ], { concurrency: 1 });
   run.settings.executionProfile = 'lean';
   saveRun(run, file);
+  // Keep the fixture's integration path explicitly; publication may detach it
+  // before the test reaches the pause, so branch-based lookup is not reliable.
+  const integration = ensureIntegrationWorktree(repo, run.id).path;
+  assert.notEqual(resolve(integration), resolve(repo), 'integration fixture must have its own worktree');
   const first = startHarness({
     repo, file, mode: 'classic', profile: 'lean', concurrency: 1, logDir: dir,
     pauseStage: 'lean-intent', pauseRelease: join(dir, 'release'), workMs: 10, checkMs: 10,
@@ -312,7 +353,6 @@ test('T1d lean: crash after publication but before receipt finalization reconcil
   const paused = loadRun(file);
   const task = Object.values(paused.tasks)[0];
   const receipt = JSON.parse(readFileSync(task.integrationReceipt!, 'utf8'));
-  const integration = integrationPath(repo, run.id)!;
   git(integration, ['checkout', '--detach', 'HEAD']);
   const published = git(repo, ['update-ref', `refs/heads/dag/${run.id}`, receipt.candidateCommit, receipt.expectedHead]);
   assert.equal(published.code, 0);
@@ -741,11 +781,14 @@ test('T2 orphan reaping is scoped to recorded pids and does not touch another ru
   const sleeper = () => {
     const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},60000)'], { detached: true, stdio: 'ignore', windowsHide: true });
     child.unref();
-    return child.pid!;
+    return child;
   };
-  const recorded = sleeper();
-  const unrelated = sleeper();
-  const otherRunPid = sleeper();
+  const recordedChild = sleeper();
+  const unrelatedChild = sleeper();
+  const otherRunChild = sleeper();
+  const recorded = recordedChild.pid!;
+  const unrelated = unrelatedChild.pid!;
+  const otherRunPid = otherRunChild.pid!;
   task.status = 'running';
   task.pid = recorded;
   task.startedAt = new Date().toISOString();
@@ -755,24 +798,33 @@ test('T2 orphan reaping is scoped to recorded pids and does not touch another ru
   otherTask.status = 'running';
   otherTask.pid = otherRunPid;
   saveRun(other, otherFile);
+  try {
+    // The fixture owns this disposable child and uses the live-spawn recorder
+    // so default recovery has a real, durable ownership proof to reap.
+    recordOrphan(run, recorded, 'task', task.id, recordedChild);
+    const [attested] = await waitForAttestedWorkers(file, [{ task: task.id, pid: recorded }]);
+    assert.ok(attested, 'fixture-owned child identity must be durably attested before runner.start');
 
-  const runner = new DagRunner(run, {
-    cwd: repo, file, persist: (state) => saveRun(state, file), concurrency: 1,
-    executor: async () => ({ exitCode: 0, output: 'ok' }),
-  });
-  await runner.start();
-  observe('t2-orphan-scope', {
-    recorded, unrelated, otherRunPid,
-    recordedAlive: alive(recorded),
-    unrelatedAlive: alive(unrelated),
-    otherRunPidAlive: alive(otherRunPid),
-    completed: run.tasks[task.id].status,
-    interrupted: runner.result?.interrupted ?? null,
-  });
-  assert.equal(alive(recorded), false, 'recorded orphan must be reaped');
-  assert.equal(alive(unrelated), true, 'unrecorded process must not be killed');
-  assert.equal(alive(otherRunPid), true, 'another run’s recorded pid must not be killed');
-  killTree(recorded); killTree(unrelated); killTree(otherRunPid);
+    const runner = new DagRunner(run, {
+      cwd: repo, file, persist: (state) => saveRun(state, file), concurrency: 1,
+      executor: async () => ({ exitCode: 0, output: 'ok' }),
+    });
+    await runner.start();
+    observe('t2-orphan-scope', {
+      recorded, unrelated, otherRunPid,
+      attested,
+      recordedAlive: alive(recorded),
+      unrelatedAlive: alive(unrelated),
+      otherRunPidAlive: alive(otherRunPid),
+      completed: run.tasks[task.id].status,
+      interrupted: runner.result?.interrupted ?? null,
+    });
+    assert.equal(alive(recorded), false, 'recorded orphan must be reaped');
+    assert.equal(alive(unrelated), true, 'unrecorded process must not be killed');
+    assert.equal(alive(otherRunPid), true, 'another run’s recorded pid must not be killed');
+  } finally {
+    killTree(recorded); killTree(unrelated); killTree(otherRunPid);
+  }
 });
 
 test('T2 recovery is resumable after interruption between salvage and worktree removal', async () => {
@@ -908,16 +960,18 @@ test('T2 Flow 3 hard crash with 4 active workers: leftover worktrees, refs, orph
   };
   const first = startHarness(config);
   const started: Array<{ task: string; pid: number }> = [];
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     const line = await first.waitFor('WORKER_STARTED', 60_000);
     const [, task, pid] = line.split(/\s+/);
     started.push({ task, pid: Number(pid) });
   }
+  const attested = await waitForAttestedWorkers(file, started);
   const beforeWorktrees = worktrees(repo).map((entry) => entry.path);
   const beforeRefs = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/dag', 'refs/heads/dag-task', 'refs/heads/dag-node', 'refs/dag-salvage']).stdout.split(/\r?\n/).filter(Boolean);
   killOnly(first.child.pid!);
   await first.exited;
   const aliveAfterKill = started.filter((entry) => alive(entry.pid));
+  assert.equal(aliveAfterKill.length, attested.length, 'all attested fixture workers must survive the orchestrator crash');
   const afterKillWorktrees = worktrees(repo).map((entry) => entry.path);
   const existingAfterKill = afterKillWorktrees.filter((path) => existsSync(path));
 
@@ -931,10 +985,12 @@ test('T2 Flow 3 hard crash with 4 active workers: leftover worktrees, refs, orph
   const leftoverWorkerDirs = afterResumeWorktrees.filter((path) => /[\\/]worker-/.test(path));
   const remainingWorktrees = afterResumeWorktrees.filter((path) => resolve(path) !== resolve(repo));
   const aliveAfterResume = started.filter((entry) => alive(entry.pid));
+  assert.equal(aliveAfterResume.length, 0, 'resume must reap every confirmed fixture worker');
   const salvageRefs = afterResumeRefs.filter((ref) => ref.startsWith('refs/dag-salvage/'));
   observe('t2-flow3-crash', {
     runId: run.id,
     started,
+    attested,
     aliveAfterKill,
     beforeWorktrees,
     afterKillWorktrees,
@@ -957,7 +1013,7 @@ test('T2 Flow 3 hard crash with 4 active workers: leftover worktrees, refs, orph
   });
   assert.deepEqual(remainingWorktrees, [], 'resume must remove every dead-run worktree');
   const reaped = executorLog(dir).filter((event) => event.event === 'dag' && /reaped \d+\/\d+ orphan/.test((event as { message?: string }).message ?? '')).map((event) => (event as { message?: string }).message ?? '');
-  assert.ok(reaped.some((message) => /reaped (\d+)\/\1 orphan/.test(message)), `resume must report reaping every orphan: ${reaped.join('; ')}`);
+  assert.ok(reaped.some((message) => message.includes(`reaped ${attested.length}/${attested.length} orphan`)), `resume must report reaping every attested orphan: ${reaped.join('; ')}`);
   assert.ok(salvageRefs.length > 0, 'uncommitted worker edits must be salvaged before removal');
   const workBeforeThird = workStarts(dir);
   const third = startHarness(config);
@@ -987,16 +1043,18 @@ test('T2 classic worktree task hard crash with 4 active workers: resume reconcil
   saveRun(run, config.file);
   const first = startHarness(config);
   const started: Array<{ task: string; pid: number }> = [];
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     const line = await first.waitFor('WORKER_STARTED', 60_000);
     const [, task, pid] = line.split(/\s+/);
     started.push({ task, pid: Number(pid) });
   }
+  const attested = await waitForAttestedWorkers(config.file, started);
   const beforeWorktrees = worktrees(repo).map((entry) => entry.path);
   const beforeRefs = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/dag', 'refs/heads/dag-task', 'refs/heads/dag-node']).stdout.split(/\r?\n/).filter(Boolean);
   killOnly(first.child.pid!);
   await first.exited;
   const aliveAfterKill = started.filter((entry) => alive(entry.pid));
+  assert.equal(aliveAfterKill.length, attested.length, 'all attested fixture workers must survive the orchestrator crash');
   const afterKillWorktrees = worktrees(repo).map((entry) => entry.path);
   writeFileSync(config.fastFlag, 'fast');
   const second = startHarness(config);
@@ -1007,10 +1065,12 @@ test('T2 classic worktree task hard crash with 4 active workers: resume reconcil
   const afterRefs = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/dag', 'refs/heads/dag-task', 'refs/heads/dag-node', 'refs/dag-salvage']).stdout.split(/\r?\n/).filter(Boolean);
   const remainingWorktrees = afterResumeWorktrees.filter((path) => resolve(path) !== resolve(repo));
   const aliveAfterResume = started.filter((entry) => alive(entry.pid));
+  assert.equal(aliveAfterResume.length, 0, 'resume must reap every confirmed fixture worker');
   const salvageRefs = afterRefs.filter((ref) => ref.startsWith('refs/dag-salvage/'));
   observe('t2-classic-crash', {
     runId: run.id,
     started,
+    attested,
     aliveAfterKill,
     beforeWorktrees,
     afterKillWorktrees,
@@ -1029,7 +1089,7 @@ test('T2 classic worktree task hard crash with 4 active workers: resume reconcil
   });
   assert.deepEqual(remainingWorktrees, [], 'classic resume must remove every dead-run worktree');
   const reaped = executorLog(dir).filter((event) => event.event === 'dag' && /reaped \d+\/\d+ orphan/.test((event as { message?: string }).message ?? '')).map((event) => (event as { message?: string }).message ?? '');
-  assert.ok(reaped.some((message) => /reaped (\d+)\/\1 orphan/.test(message)), `classic resume must report reaping every orphan: ${reaped.join('; ')}`);
+  assert.ok(reaped.some((message) => message.includes(`reaped ${attested.length}/${attested.length} orphan`)), `classic resume must report reaping every attested orphan: ${reaped.join('; ')}`);
   assert.ok(salvageRefs.length > 0, 'classic resume must salvage uncommitted worker edits');
   cleanupWorkers(dir);
 });
@@ -1049,16 +1109,18 @@ test('T2 lean hard crash with 4 active workers: attempt worktrees and orphans', 
   saveRun(run, config.file);
   const first = startHarness(config);
   const started: Array<{ task: string; pid: number }> = [];
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     const line = await first.waitFor('WORKER_STARTED', 60_000);
     const [, task, pid] = line.split(/\s+/);
     started.push({ task, pid: Number(pid) });
   }
+  const attested = await waitForAttestedWorkers(config.file, started);
   const beforeWorktrees = worktrees(repo).map((entry) => entry.path);
   const beforeRefs = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/dag', 'refs/heads/dag-task', 'refs/heads/dag-node']).stdout.split(/\r?\n/).filter(Boolean);
   killOnly(first.child.pid!);
   await first.exited;
   const aliveAfterKill = started.filter((entry) => alive(entry.pid));
+  assert.equal(aliveAfterKill.length, attested.length, 'all attested fixture workers must survive the orchestrator crash');
   writeFileSync(config.fastFlag, 'fast');
   const second = startHarness(config);
   const line = await second.waitFor('HARNESS_RESULT', 120_000);
@@ -1068,10 +1130,12 @@ test('T2 lean hard crash with 4 active workers: attempt worktrees and orphans', 
   const afterRefs = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/dag', 'refs/heads/dag-task', 'refs/heads/dag-node', 'refs/dag-salvage']).stdout.split(/\r?\n/).filter(Boolean);
   const remainingWorktrees = afterResumeWorktrees.filter((path) => resolve(path) !== resolve(repo));
   const aliveAfterResume = started.filter((entry) => alive(entry.pid));
+  assert.equal(aliveAfterResume.length, 0, 'resume must reap every confirmed fixture worker');
   const salvageRefs = afterRefs.filter((ref) => ref.startsWith('refs/dag-salvage/'));
   observe('t2-lean-crash', {
     runId: run.id,
     started,
+    attested,
     aliveAfterKill,
     beforeWorktrees,
     afterResumeWorktrees,
@@ -1090,7 +1154,7 @@ test('T2 lean hard crash with 4 active workers: attempt worktrees and orphans', 
   });
   assert.deepEqual(remainingWorktrees, [], 'lean resume must remove every dead-run worktree');
   const reaped = executorLog(dir).filter((event) => event.event === 'dag' && /reaped \d+\/\d+ orphan/.test((event as { message?: string }).message ?? '')).map((event) => (event as { message?: string }).message ?? '');
-  assert.ok(reaped.some((message) => /reaped (\d+)\/\1 orphan/.test(message)), `lean resume must report reaping every orphan: ${reaped.join('; ')}`);
+  assert.ok(reaped.some((message) => message.includes(`reaped ${attested.length}/${attested.length} orphan`)), `lean resume must report reaping every attested orphan: ${reaped.join('; ')}`);
   assert.ok(salvageRefs.length > 0, 'lean resume must salvage uncommitted worker edits');
   cleanupWorkers(dir);
 });

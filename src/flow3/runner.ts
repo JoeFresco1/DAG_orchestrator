@@ -1126,9 +1126,10 @@ export class FlowRunner {
       },
       registerKill: fn => { kill = fn; if (finished) killOnce(); },
       aborted: () => finished,
-      setPid: pid => { if (!finished) {
-        if (pid) recordOrphan(this.state, pid, 'task', observed.id); else clearOrphan(this.state, observed.pid);
-        observed.pid = pid; tokens.setPid?.(pid); this.save();
+      setPid: (pid, child) => { if (!finished) {
+        if (pid && phase !== 'investigate') recordOrphan(this.state, pid, 'task', observed.id, child, () => this.save());
+        if (!pid) clearOrphan(this.state, observed.pid);
+        observed.pid = pid; tokens.setPid?.(pid, child); this.save();
       } },
     };
     let status = 'pass';
@@ -1560,8 +1561,9 @@ export class FlowRunner {
       if (work) { task.model = work.task.model; task.variant = work.task.variant; }
       this.event('note', null, `Last-resort investigation ${key}: ${owner}; existing repair allowance only`);
       await this.phase(task, 'investigate', harness, workspace.path, worker, task, { reviewOutputFile: outputFile,
-        setPid: pid => {
-          if (pid) recordOrphan(this.state, pid, 'investigation', key); else clearOrphan(this.state, record.pid ?? null);
+        setPid: (pid, child) => {
+          if (pid) recordOrphan(this.state, pid, 'investigation', key, child, () => this.save());
+          else clearOrphan(this.state, record.pid ?? null);
           record.pid = pid;
         } });
       if (worker.tainted || this.stopped()) throw Error('Investigation interrupted; diagnosis cannot authorize repair');

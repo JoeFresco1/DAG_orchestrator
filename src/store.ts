@@ -8,7 +8,7 @@
 // append-only event log, and the task/graph operations the CLI and viewer call.
 // ---------------------------------------------------------------------------
 import { randomUUID } from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import {
   appendFileSync,
   closeSync,
@@ -1175,8 +1175,8 @@ export interface RecoveryResult {
 export function recoverInterrupted(run: Run): RecoveryResult {
   const requeued: string[] = [];
   const orphanPids: number[] = Object.values(run.flowState?.investigations ?? {}).flatMap(i => i.pid ? [i.pid] : []);
-  // Orphan pids are not forgotten: they move into the run-level ledger with
-  // their process start time so a later kill-orphans can still reap them.
+  // Historical pids are not forgotten: they move into the ledger as unknown
+  // identities and remain reportable, but cannot authorize termination.
   for (const [key, investigation] of Object.entries(run.flowState?.investigations ?? {})) {
     if (investigation.pid) recordOrphan(run, investigation.pid, 'investigation', key);
   }
@@ -1237,7 +1237,7 @@ export function processStartTime(pid: number): string | null {
   try {
     const res = process.platform === 'win32'
       ? spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
-          `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()`],
+          `(Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}' -ErrorAction Stop).CreationDate.ToFileTimeUtc()`],
           { encoding: 'utf8', windowsHide: true, timeout: 10_000 })
       : spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)],
           { encoding: 'utf8', windowsHide: true, timeout: 10_000 });
@@ -1248,44 +1248,68 @@ export function processStartTime(pid: number): string | null {
   }
 }
 
-// Non-blocking capture: patches the ledger entry when the OS query lands. The
-// spawn path must never block on process inspection (it delays pid persistence
-// and perturbs load-sensitive callers); the rare recovery/kill paths backfill
-// synchronously instead.
-function captureStartTimeAsync(run: Run, pid: number): void {
+// Non-blocking capture on the live spawn path. Requiring the runner to still
+// be the child's OS parent prevents a recycled PID from being adopted.
+function captureStartTimeAsync(run: Run, entry: Run['orphanLedger'][number], owner: ChildProcess, onAttested?: () => void): void {
+  const { pid, recordedAt } = entry;
   try {
     const [cmd, args] = process.platform === 'win32'
       ? ['powershell', ['-NoProfile', '-NonInteractive', '-Command',
-          `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToFileTimeUtc()`]]
-      : ['ps', ['-o', 'lstart=', '-p', String(pid)]];
+          `$p=Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}' -ErrorAction Stop; [Console]::WriteLine(('{0}|{1}' -f $p.CreationDate.ToFileTimeUtc(),$p.ParentProcessId))`]]
+      : ['ps', ['-o', 'lstart=,ppid=', '-p', String(pid)]];
     const child = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     child.stdout?.on('data', (chunk) => { out += chunk; });
     child.on('error', () => undefined);
-    child.on('close', () => {
-      const entry = run.orphanLedger.find((e) => e.pid === pid);
-      const value = out.trim();
-      if (entry && !entry.startTime && value) entry.startTime = value;
+    child.on('close', (code) => {
+      if (code !== 0 || owner.exitCode !== null || owner.signalCode !== null) return;
+      const current = run.orphanLedger.find((e) => e === entry);
+      const fields = out.trim();
+      const [value, parent] = process.platform === 'win32'
+        ? fields.split('|')
+        : fields.match(/^(.*)\s+(\d+)$/)?.slice(1) ?? ['', ''];
+      // A query that completes after the child exited may observe a recycled
+      // PID. Require this exact entry, a live runner parent, and the spawn window.
+      const parentPid = Number(parent);
+      if (current && !current.startTime && value &&
+          parentPid === process.pid && Date.now() - Date.parse(recordedAt) < 30_000 && startIsNearSpawn(value, recordedAt)) {
+        current.startTime = value;
+        current.identitySource = 'spawn';
+        try {
+          if (onAttested) onAttested();
+          else {
+            const file = pathByRun.get(run)?.file;
+            if (file) saveRun(run, file);
+          }
+        } catch { /* best effort proof persistence */ }
+      }
     });
   } catch {
-    // best effort: the kill path backfills synchronously
+    // best effort; without a spawn-time proof the entry remains report-only.
   }
 }
 
-function pidAlive(pid: number): boolean {
-  try { process.kill(pid, 0); return true; } catch { return false; }
+function startIsNearSpawn(value: string, recordedAt: string): boolean {
+  const recorded = Date.parse(recordedAt);
+  if (!Number.isFinite(recorded)) return false;
+  const windows = process.platform === 'win32';
+  const started = windows ? (Number(value) - 116444736000000000) / 10_000 : Date.parse(value);
+  // Allow for time spent in spawn and second-resolution POSIX output. Never
+  // accept a start after the callback that recorded the original child.
+  return Number.isFinite(started) && Math.floor(started) <= recorded && started >= recorded - 5_000;
 }
 
 /** Record a child pid; the start time is captured without blocking the caller. */
-export function recordOrphan(run: Run, pid: number, source: 'task' | 'investigation', ref: string): void {
+export function recordOrphan(run: Run, pid: number, source: 'task' | 'investigation', ref: string, owner?: ChildProcess, onAttested?: () => void): void {
   if (!Number.isSafeInteger(pid) || pid <= 0) return;
   const existing = run.orphanLedger.find((e) => e.pid === pid);
-  if (existing) {
-    if (existing.startTime === null) captureStartTimeAsync(run, pid);
-    return;
-  }
-  run.orphanLedger.push({ pid, startTime: null, source, ref, recordedAt: new Date().toISOString() });
-  captureStartTimeAsync(run, pid);
+  const liveChild = owner?.pid === pid && owner.exitCode === null && owner.signalCode === null ? owner : undefined;
+  if (existing && !liveChild) return;
+  const recordedAt = new Date().toISOString();
+  if (existing && liveChild) clearOrphan(run, pid);
+  const entry: Run['orphanLedger'][number] = { pid, startTime: null, source, ref, recordedAt };
+  run.orphanLedger.push(entry);
+  if (liveChild) captureStartTimeAsync(run, entry, liveChild, onAttested);
 }
 
 export function clearOrphan(run: Run, pid: number | null): void {
@@ -1293,13 +1317,12 @@ export function clearOrphan(run: Run, pid: number | null): void {
   run.orphanLedger = run.orphanLedger.filter((e) => e.pid !== pid);
 }
 
-// Reap processes left behind by a crashed run. Every kill is validated against
-// the ledger's recorded process start time: a pid alone is never enough
-// (Windows recycles pids quickly). Entries are cleared on confirmed death.
+// Reap only identities attested by the live spawn path. Legacy/recovered pids
+// remain report-only because a current PID lookup cannot prove historical ownership.
 export function killOrphans(run: Run, recovered: number[] = []): { pid: number; killed: boolean }[] {
   const out: { pid: number; killed: boolean }[] = [];
-  // Legacy/state pids join the ledger first so every kill path validates the
-  // same way, and kept orphans stay reapable across resumes.
+  // Legacy/state pids join as unknown, report-only entries. Never backfill
+  // ownership from whichever process happens to have the PID now.
   for (const [key, investigation] of Object.entries(run.flowState?.investigations ?? {})) {
     if (investigation.pid) recordOrphan(run, investigation.pid, 'investigation', key);
   }
@@ -1315,34 +1338,38 @@ export function killOrphans(run: Run, recovered: number[] = []): { pid: number; 
   for (const entry of [...run.orphanLedger]) {
     const { pid } = entry;
     const where = entry.source === 'task' && entry.ref !== 'recovered' ? entry.ref : null;
-    if (!pidAlive(pid)) {
+    if (!isProcessAlive(pid)) {
       forgetPid(pid);
       out.push({ pid, killed: false });
       logEvent(run, 'note', where, `orphan pid ${pid}: not found`);
       continue;
     }
+    if (entry.identitySource !== 'spawn' || !entry.startTime) {
+      out.push({ pid, killed: false });
+      logEvent(run, 'note', where, `orphan pid ${pid}: left alone (historical identity unknown)`);
+      continue;
+    }
     const observed = processStartTime(pid);
-    // Rare path: backfill a start time the async capture has not landed yet, so
-    // validation always compares two real observations before any kill.
-    if (!entry.startTime) entry.startTime = observed;
-    if (!entry.startTime || !observed || observed !== entry.startTime) {
-      if (entry.startTime) {
+    if (!observed || observed !== entry.startTime) {
+      if (observed) {
         // Our process is confirmed dead and the pid now belongs to someone
         // else: drop the stale record and never touch the new owner.
         forgetPid(pid);
         out.push({ pid, killed: false });
         logEvent(run, 'note', where, `orphan pid ${pid}: left alone (pid recycled to another process)`);
       } else {
-        // Start time unverifiable: never kill on pid alone; keep for inspection.
         out.push({ pid, killed: false });
-        logEvent(run, 'note', where, `orphan pid ${pid}: left alone (start time unverifiable)`);
+        logEvent(run, 'note', where, `orphan pid ${pid}: left alone (identity unverifiable)`);
       }
       continue;
     }
+    // PID validation and termination are separate OS operations; a narrow
+    // reuse race remains because portable Node APIs cannot signal a process
+    // handle obtained atomically with this identity check.
     const killed = killPid(pid);
-    forgetPid(pid);
+    if (killed) forgetPid(pid);
     out.push({ pid, killed });
-    logEvent(run, 'note', where, `orphan pid ${pid}: ${killed ? 'killed' : 'not found'}`);
+    logEvent(run, 'note', where, `orphan pid ${pid}: ${killed ? 'killed' : 'termination failed; retained for inspection'}`);
   }
   touch(run);
   return out;
