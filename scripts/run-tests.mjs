@@ -37,6 +37,17 @@ if (suites.length === 0) throw new Error('No script-level tests found');
 // the compiled suite (they manage locks, ports and process trees of their own).
 const second = spawnSync(process.execPath, ['--test', ...suites], { stdio: 'inherit', windowsHide: true });
 if (second.error) console.error(second.error.message);
+
+// Test teardown: sweep the dwt worktree roots this run created (Fix 6). The
+// sweep is ownership-checked and never touches roots belonging to other runs.
+try {
+  const { sweepDwtRoots } = await import(new URL('../dist/test-helpers.js', import.meta.url));
+  const removed = sweepDwtRoots();
+  if (removed.length > 0) console.log(`teardown: removed ${removed.length} dwt worktree root(s)`);
+} catch (err) {
+  console.error(`teardown sweep failed: ${err instanceof Error ? err.message : err}`);
+}
+
 const code = (run) => (run.status === null ? (run.error ? 1 : 0) : run.status);
 const firstCode = code(result), secondCode = code(second);
 process.exitCode = firstCode === 0 ? secondCode : firstCode;
