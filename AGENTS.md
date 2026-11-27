@@ -22,7 +22,7 @@ See `docs/flow3.md` and the current architecture in `docs/dag-flow3.0.md`.
 - No per-node planning or semantic review gate and no shared setup/coding
   deadline. Frozen acceptance identity revalidation still runs at each
   checkpoint. One bounded advisory review runs alongside dispatch when
-  an agent command is available; it cannot gate a worker.
+  explicitly configured (flow3.advisoryCommand); it cannot gate a worker.
 - Pool slots keep warm dependencies. Straight chains reuse their worktree and
   Codex/OpenCode/Claude conversation. File overlap serializes units.
 - A concrete implementation failure gets one retry preserving saved edits.
