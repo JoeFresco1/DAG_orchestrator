@@ -72,6 +72,7 @@ export interface ServeOptions {
   port?: number;
   autoResume?: boolean;
   killOrphansOnResume?: boolean;
+  resumeRunId?: string;
   open?: boolean;
 }
 
@@ -116,11 +117,15 @@ function runtimeFor(runId: string): RunRuntime | null {
   const active = matches.filter((m) => !m.found.archived);
   if (active.length > 1) return null; // ambiguous: the caller reports 409
   const pick = active[0] ?? matches[0];
+  return rememberRuntime(runId, pick.found.file, pick.dir, pick.found.archived);
+}
+
+function rememberRuntime(runId: string, file: string, projectDir: string, archived: boolean): RunRuntime {
   const rt: RunRuntime = {
     runId,
-    projectDir: pick.dir,
-    file: pick.found.file,
-    archived: pick.found.archived,
+    projectDir,
+    file,
+    archived,
     runner: null,
     releaseLock: null,
     jobStartedAt: null,
@@ -163,7 +168,7 @@ function activeRuntimeForFile(file: string): RunRuntime | null {
 // ---------------------------------------------------------------------------
 
 /** Validate, lock, snapshot settings and start a runner for one runtime. */
-async function startRun(rt: RunRuntime, opts: StartOptions, automatic = false): Promise<StartResult> {
+async function startRun(rt: RunRuntime, opts: StartOptions, automatic?: { killOrphansOnResume?: boolean }): Promise<StartResult> {
   if (rt.archived) {
     return { started: false, error: 'this run is archived (history) and cannot be started', code: 409 };
   }
@@ -192,8 +197,21 @@ async function startRun(rt: RunRuntime, opts: StartOptions, automatic = false): 
       lock();
       return { started: false, error: err instanceof Error ? err.message : String(err), code: 400 };
     }
-    if (automatic && (run.flowState?.userStopped || run.flowState?.quotaWait?.manual)) {
+    if (run.id !== rt.runId) {
+      lock(); return { started: false, error: 'Run file now belongs to a different run', code: 409 };
+    }
+    const flow = run.flowState;
+    if (automatic && (flow?.userStopped || flow?.quotaWait?.manual)) {
       lock(); return { started: false, error: 'Run is waiting for an explicit start', code: 409 };
+    }
+    const pendingAcceptance = flow?.acceptanceStatus === 'pending' && flow.completion?.required.length &&
+      flow.completion.required.every(id => run.tasks[id]?.status === 'completed');
+    if (automatic && !flow?.quotaWait && !Object.values(run.tasks).some(task => task.status === 'running') &&
+        !pendingAcceptance && !flow?.checkpoints.some(check => check.outcome === 'running') &&
+        !(flow?.implementationComplete && flow.review?.status === 'pending' &&
+          flow.checkpoints.some(check => check.kind === 'final' && check.passed)) &&
+        getReady(run).length === 0) {
+      lock(); return { started: false, code: 204 };
     }
     if (opts.ids != null) {
       const unknown = opts.ids.filter((id) => !run.tasks[id]);
@@ -242,7 +260,8 @@ async function startRun(rt: RunRuntime, opts: StartOptions, automatic = false): 
       };
     }
 
-    rt.runner = new DagRunner(run, { file: rt.file, persist: (state) => saveRun(state, rt.file) });
+    rt.runner = new DagRunner(run, { file: rt.file, killOrphansOnResume: automatic?.killOrphansOnResume,
+      persist: (state) => saveRun(state, rt.file) });
     rt.releaseLock = lock;
     rt.jobStartedAt = new Date().toISOString();
     rt.activeScope = scope;
@@ -256,9 +275,10 @@ async function startRun(rt: RunRuntime, opts: StartOptions, automatic = false): 
     // event count now to detect a synchronous setup refusal below.
     const eventsBefore = run.events.length;
     void rt.runner.start(run.settings.executionProfile === 'flow3' && opts.ids == null ? null : new Set(scope)).finally(() => {
-      rt.releaseLock?.();
-      rt.releaseLock = null;
-      saveRun(run, rt.file);
+      try { saveRun(run, rt.file); } finally {
+        rt.releaseLock?.();
+        rt.releaseLock = null;
+      }
     });
     await sleepMs(60);
     if (!rt.runner.isRunning && rt.runner.result) {
@@ -304,18 +324,16 @@ export function startServer(opts: ServeOptions): void {
   const basePort = opts.port ?? 8787;
   singleRunMode = Boolean(opts.file);
 
-  if (opts.file) {
-    const entry = addProject(opts.file);
-    const dir = projectOf(entry.file);
-    const active = activeRunFile(dir);
-    if (existsSync(active)) {
+  const focusedFile = opts.file ? addProject(opts.file).file : undefined;
+  if (focusedFile) {
+    if (existsSync(focusedFile)) {
       try {
-        defaultRunId = loadRun(active).id;
+        defaultRunId = loadRun(focusedFile).id;
+        rememberRuntime(defaultRunId, focusedFile, projectOf(focusedFile), false);
       } catch {
         defaultRunId = null;
       }
     }
-    if (defaultRunId) runtimeFor(defaultRunId);
   }
 
   const processStartedAt = Date.now();
@@ -950,7 +968,7 @@ export function startServer(opts: ServeOptions): void {
       );
     }
     if (opts.open) openBrowser(`http://localhost:${listeningPort}`);
-    if (opts.autoResume) void autoResumeAll(opts.killOrphansOnResume ?? false);
+    if (opts.autoResume) void autoResumeAll();
   });
   // Walk the port up a few times so two hubs started together do not collide.
   server.on('error', (err: NodeJS.ErrnoException) => {
@@ -983,37 +1001,27 @@ export function startServer(opts: ServeOptions): void {
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 
-  // After a restart, resume every project that still has ready work. Foreign
-  // locks are respected: another live process owns that run, not us.
-  async function autoResumeAll(killOrphansOnResume: boolean): Promise<void> {
-    for (const dir of projectDirs()) {
-      const active = activeRunFile(dir);
-      if (!existsSync(active)) continue;
-      const row = listRuns(dir).find((r) => !r.archived);
-      if (!row) continue;
-      const rt = runtimeFor(row.runId);
-      if (!rt) continue;
+  async function autoResumeAll(): Promise<void> {
+    const files = focusedFile ? [focusedFile] : projectDirs().map(activeRunFile);
+    for (const file of files) {
+      if (!existsSync(file)) continue;
+      const dir = projectOf(file);
       try {
-        assertNoForeignLock(rt.file);
+        const saved = loadRun(file);
+        if (opts.resumeRunId && saved.id !== opts.resumeRunId) {
+          console.log(`auto-resume: ${projectName(dir)}: saved run was replaced; restart held`);
+          continue;
+        }
+        const rt = runtimeFor(saved.id);
+        if (!rt || resolve(rt.file) !== resolve(file)) continue;
+        const result = await startRun(rt, { ids: null }, { killOrphansOnResume: opts.killOrphansOnResume });
+        if (result.code === 204) continue;
+        console.log(result.started
+          ? `auto-resume: ${projectName(dir)}: running ${result.scope?.length ?? 0} task(s)`
+          : `auto-resume: ${projectName(dir)}: not started (${result.error})`);
       } catch (err) {
         console.log(`auto-resume: ${projectName(dir)}: ${err instanceof Error ? err.message : String(err)}`);
-        continue;
       }
-      const saved = loadRun(rt.file);
-      if (saved.flowState?.userStopped || saved.flowState?.quotaWait?.manual) continue;
-      if (killOrphansOnResume) {
-        const killed = await mutate(rt.file, (run) => killOrphans(run), 'serve auto-resume');
-        const n = killed.filter((k) => k.killed).length;
-        if (n > 0) console.log(`auto-resume: ${projectName(dir)}: killed ${n} orphan(s)`);
-      }
-      const run = loadRun(rt.file);
-      if (!run.flowState?.quotaWait && getReady(run).length === 0) continue;
-      const result = await startRun(rt, { ids: null }, true);
-      console.log(
-        result.started
-          ? `auto-resume: ${projectName(dir)}: running ${result.scope?.length ?? 0} task(s)`
-          : `auto-resume: ${projectName(dir)}: not started (${result.error})`,
-      );
     }
   }
 }

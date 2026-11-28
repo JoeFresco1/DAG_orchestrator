@@ -63,6 +63,26 @@ test('last-resort simulated LLM diagnoses an unfamiliar failure; real checks and
   assert.equal(git(f.cwd, ['show', `dag/${f.run.id}:amount.mjs`]).stdout, fixed.trim());
 });
 
+test('an unresolved live worker from an earlier resume still holds investigation', async () => {
+  const f = fixture();
+  const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { windowsHide: true, stdio: 'ignore' });
+  assert.ok(child.pid);
+  const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+  try {
+    recordOrphan(f.run, child.pid, 'task', 'amount');
+    const { r, calls } = runner(f);
+    await r.start();
+    assert.equal(calls.filter(phase => phase === 'investigate').length, 0);
+    assert.equal(f.run.tasks.peer.status, 'completed');
+    assert.equal(r.result?.flow3?.passed, false);
+    assert.ok(f.run.orphanLedger.some(entry => entry.pid === child.pid));
+    assert.equal(child.exitCode, null);
+  } finally {
+    child.kill();
+    await closed;
+  }
+});
+
 function workRecoveryFixture(mode: 'unknown' | 'exhausted' | 'retry' | 'protected' | 'unowned' | 'auth' | 'dispute' | 'quota') {
   const f = fixture(mode === 'protected' ? { repairProtectedPaths: ['amount.mjs'] } : mode === 'quota' ? { quotaReservePercent: 5 } : {});
   delete f.run.tasks.peer;

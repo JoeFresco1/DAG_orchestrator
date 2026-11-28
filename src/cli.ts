@@ -27,12 +27,13 @@ usage: dag <cmd> [flags]
   neutral-run --file request.json
                                execute a legacy-shaped task graph via neutral v1
 
-  launch [--all | --dir F ...] [--open] [--auto-resume]
+  launch [--all | --dir F ...] [--open] [--auto-resume | --supervise]
                                one server per project, stable port each
   servers [--json] | servers --stop --all|--dir F
   projects [list|add --dir F [--name N]|rm <id|path|name>|open <id|name>]
                                open: hub page for one project
-  serve [--file F] [--port 8787] [--open] [--auto-resume] [--kill-orphans]
+  serve [--file F] [--port 8787] [--open] [--auto-resume | --supervise] [--kill-orphans | --keep-orphans]
+         --supervise needs --file and restarts the server at most twice after a crash
                                no --file: one hub for every registered project
   schedule add --file F [--name N] [--at "YYYY-MM-DD HH:MM"] [--after JOB]
       [--concurrency N] [--retries N] [--timeout SEC] [--silence SEC]

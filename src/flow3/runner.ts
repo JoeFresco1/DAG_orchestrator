@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlin
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { addTask, acquireLock, attemptLogPath, atomicWriteJson, clearOrphan, heartbeatPath, killOrphans, lockHeldBy, logEvent, recoverInterrupted, recordOrphan, runPaths, skipBlocked, skipGated } from '../store.js';
+import { addTask, acquireLock, attemptLogPath, atomicWriteJson, clearOrphan, heartbeatPath, isProcessAlive, killOrphans, lockHeldBy, logEvent, orphanedPids, recoverInterrupted, recordOrphan, runPaths, skipBlocked, skipGated } from '../store.js';
 import { commitAll, createTaskWorktree, ensureIntegrationWorktree, git, isGitRepo, reconcileRunWorktrees, removeWorktree, snapshotCommit, snapshotExcludes } from '../git-worktree.js';
 import { depsMet, describeDeps, gateBlocks, transitiveDepSet } from '../graph.js';
 import { planAttempt } from '../harness-chain.js';
@@ -76,6 +76,12 @@ export class FlowRunner {
   private deadline = 0;
   private logBytes = new Map<string, number>();
   private recovery = { requeued: [] as string[], orphanPids: [] as number[] };
+  private unresolvedOrphans: number[] = [];
+
+  private hasUnresolvedOrphans(): boolean {
+    this.unresolvedOrphans = this.unresolvedOrphans.filter(isProcessAlive);
+    return this.unresolvedOrphans.length > 0;
+  }
 
   constructor(readonly state: Run, private opts: Options, private ownedFiles: Set<string>) {
     this.repo = resolve(opts.cwd ?? (opts.file ? dirname(opts.file) : process.cwd()));
@@ -176,11 +182,12 @@ export class FlowRunner {
       this.reopenProducers(this.required());
       for (const id of this.scope) if (!this.state.tasks[id].node) throw Error(`${id}: Flow 3.0 needs goal, touches, creates, relies_on and one verify command (dag edit --verify ...)`);
       this.recovery = recoverInterrupted(this.state);
-      if (this.opts.killOrphansOnResume !== false && this.recovery.orphanPids.length > 0 &&
+      if (this.opts.killOrphansOnResume !== false && orphanedPids(this.state).length > 0 &&
           (!file || lockHeldBy(file))) {
         const killed = killOrphans(this.state, this.recovery.orphanPids);
         this.event('note', null, `reaped ${killed.filter((item) => item.killed).length}/${killed.length} orphan process(es) from the interrupted run`);
       }
+      this.unresolvedOrphans = orphanedPids(this.state).filter(isProcessAlive);
       if (!isGitRepo(this.repo)) throw Error('Flow 3.0 requires a Git repository for its worker pool and integration branch');
       this.integration = ensureIntegrationWorktree(this.repo, this.state.id, undefined, file ? snapshotExcludes(file, this.repo) : undefined);
       const protectedWorktrees = new Set<string>();
@@ -337,7 +344,7 @@ export class FlowRunner {
   private pinInterruptedWork(task: Task): void {
     const state = task.nodeState!, saved = state.quotaCapture!;
     const ref = 'refs/dag/quota/' + this.state.id + '/' + task.id;
-    if (saved.attempt !== task.attempts || saved.definition !== definition(task) || this.recovery.orphanPids.length ||
+    if (saved.attempt !== task.attempts || saved.definition !== definition(task) || this.hasUnresolvedOrphans() ||
       saved.path !== state.worker || !existsSync(saved.path)) throw failure('Cannot identify interrupted worktree; source preserved', 'worktree');
     const current = git(saved.path, ['rev-parse', 'HEAD']).stdout;
     if (current !== saved.head && (git(saved.path, ['rev-parse', 'HEAD^']).stdout !== saved.head ||
@@ -576,7 +583,7 @@ export class FlowRunner {
       // A quota checkpoint already contains any replayed prerequisite edits.
       const dependencyWork = continuation ? undefined : task.nodeState?.dependencyWork;
       if (dependencyWork && (dependencyWork.definition !== definition(task) || dependencyWork.attempt !== task.attempts)) throw failure('Saved prerequisite recovery belongs to changed work; source preserved', 'integration');
-      if (continuation && (continuation.definition !== definition(task) || continuation.attempt !== task.attempts || continuation.remainingMs <= 0 || continuation.dispatching || this.recovery.orphanPids.length)) throw failure('Interrupted work cannot safely resume; inspect saved source', 'budget');
+      if (continuation && (continuation.definition !== definition(task) || continuation.attempt !== task.attempts || continuation.remainingMs <= 0 || continuation.dispatching || this.hasUnresolvedOrphans())) throw failure('Interrupted work cannot safely resume; inspect saved source', 'budget');
       if (this.settings.quotaReservePercent !== undefined) {
         const selected = planAttempt(task.harnessChain ?? this.state.settings.harnessChain, Math.max(1, task.attemptsInCycle + (continuation ? 0 : 1)));
         const provider = this.provider(task, this.opts.workCommand?.(task) ?? selected?.harness?.cmd ?? task.cmd ?? '');
@@ -797,7 +804,7 @@ export class FlowRunner {
   /** Resume verification of saved repair edits without another coding dispatch or allowance. */
   private async recoverRepair(task: Task, worker: Worker): Promise<boolean> {
     const saved = task.nodeState, baseline = saved?.repairBaseline, path = saved?.worker;
-    if (!baseline || !path || !existsSync(path) || this.recovery.orphanPids.length) throw failure('Checkpoint repair allowance exhausted; saved repair needs inspection and retry cannot replenish its dispatch', 'budget');
+    if (!baseline || !path || !existsSync(path) || this.hasUnresolvedOrphans()) throw failure('Checkpoint repair allowance exhausted; saved repair needs inspection and retry cannot replenish its dispatch', 'budget');
     if (git(path, ['rev-parse', 'HEAD']).stdout !== baseline.head) throw failure('Repair recovery held: saved Git history changed', 'integration');
     const before = new Map(baseline.files), after = snapshot(path);
     const changed = [...new Set([...before.keys(), ...after.keys()])].filter(file => before.get(file) !== after.get(file));
@@ -915,7 +922,7 @@ export class FlowRunner {
   }
   private async resumeCorrectedVerification(task: Task, worker: Worker): Promise<boolean> {
     const saved = task.nodeState!.verificationCorrection!;
-    if (this.recovery.orphanPids.length) throw failure('Verification correction recovery held: orphan executors need inspection', 'worktree');
+    if (this.hasUnresolvedOrphans()) throw failure('Verification correction recovery held: orphan executors need inspection', 'worktree');
     this.reset(worker);
     const restored = git(worker.path, ['reset', '--hard', saved.work.commit]);
     if (restored.code) throw failure(`Cannot restore corrected verification source: ${restored.stderr}`, 'worktree');
@@ -1523,7 +1530,7 @@ export class FlowRunner {
     const failureText = review ? decision.reason : output;
     const eligible = decision.category === (review ? 'review' : 'unknown') || (work && decision.category === 'implementation');
     if (decision.action !== 'hold' || !eligible || this.settings.failureInvestigation === false ||
-      !harness || !this.opts.file || !this.opts.persist || this.stopped() || this.recovery.orphanPids.length || this.state.flowState!.quotaWait ||
+      !harness || !this.opts.file || !this.opts.persist || this.stopped() || this.hasUnresolvedOrphans() || this.state.flowState!.quotaWait ||
       transientProviderFailure(failureText) || (!review && /human|manual|approval|permission|credentials?|authentication|quota|rate.limit|context.length|context.window/i.test(failureText))) return decision;
     const before = hash(JSON.stringify([...snapshot(cwd)]));
     const identity = this.identity(cwd, [command]);

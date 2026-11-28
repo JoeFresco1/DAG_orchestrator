@@ -449,6 +449,13 @@ base. Resume checks that base again before verifying saved repair edits or
 landing a recovered candidate. A confirmed defect uses the existing in-place
 repair and the task's original verification before landing.
 
+To supervise an unattended run, start its viewer with
+`dag serve --file <run-file> --supervise` or use `dag launch --dir <project> --supervise`.
+The supervisor restarts a crashed viewer up to twice and resumes the same saved
+run under its existing lock and budgets. A deliberate viewer shutdown stops the
+supervisor. A run explicitly stopped by the user or held for manual quota
+approval still waits for an explicit start.
+
 Unclassified local-verification and checkpoint failures use the same investigator.
 This defaults on; `flow3.failureInvestigation: false` disables it. The command is
 the existing configured/inferred repair harness. `phaseTimeouts.investigate`
