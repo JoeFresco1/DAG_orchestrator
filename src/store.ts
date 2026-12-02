@@ -40,6 +40,7 @@ import {
   EVENT_RING_LIMIT,
   STORAGE_VERSION,
   type DagEvent,
+  type DispatchRecord,
   type EventType,
   type Run,
   type RunSettings,
@@ -667,6 +668,7 @@ function normalizeTask(raw: Partial<Task>, run: Run, index: number): Task {
     integrationQueuedAt: raw.integrationQueuedAt,
     reviewSourceCommit: raw.reviewSourceCommit,
     phaseHistory: raw.phaseHistory,
+    dispatchHistory: raw.dispatchHistory,
     milestones: raw.milestones,
     lastRejection: raw.lastRejection ?? null,
     model: raw.model ?? null,
@@ -1078,6 +1080,12 @@ export function retryTask(run: Run, id: string, cascade = false): string[] {
   const task = run.tasks[id];
   if (!task) throw new Error(`unknown task ${id}`);
   if (task.status === 'running') throw new Error(`task ${id} is running; stop the run first`);
+  // A dispatch whose result was never captured may have applied external work.
+  // Normal retry must not silently replay it; the operator resolves it explicitly.
+  const retryTargets = [task, ...(cascade ? Object.values(run.tasks).filter(other => other.id !== id &&
+    (other.status === 'failed' || other.status === 'skipped') && isDescendant(run, other.id, id, new Set())) : [])];
+  const ambiguous = retryTargets.find(target => unresolvedAmbiguousDispatch(target));
+  if (ambiguous) throw new Error(`task ${ambiguous.id} has ambiguous external work; resolve it with dag resume --resolve-ambiguous ${ambiguous.id} --resolution safe-to-repeat --reason <reason>`);
   const touched: string[] = [];
   const requeue = (t: Task): void => {
     // Landing failures resume verified source; other retries redo implementation.
@@ -1153,6 +1161,8 @@ export function retryFailed(run: Run, cascade = false): string[] {
   const failed = Object.values(run.tasks)
     .filter((t) => t.status === 'failed' || t.status === 'skipped')
     .map((t) => t.id);
+  const ambiguous = failed.map(id => run.tasks[id]).find(task => unresolvedAmbiguousDispatch(task));
+  if (ambiguous) throw new Error(`task ${ambiguous.id} has ambiguous external work; resolve it with dag resume --resolve-ambiguous ${ambiguous.id} --resolution safe-to-repeat --reason <reason>`);
   const touched = new Set<string>();
   for (const id of failed) {
     for (const t of retryTask(run, id, cascade)) touched.add(t);
@@ -1168,12 +1178,62 @@ export function retryFailed(run: Run, cascade = false): string[] {
 export interface RecoveryResult {
   requeued: string[];
   orphanPids: number[];
+  /** Tasks held until the operator can reconcile a prior dispatch. */
+  ambiguous?: string[];
+  /** Tasks explicitly resolved safe-to-repeat in this recovery pass. */
+  resolved?: string[];
+}
+
+function ambiguousRecoveryFailureKind(kind: Task['failureKind']): Task['failureKind'] {
+  // The ambiguity hold governs whether work may run again. Preserve an already
+  // recorded infrastructure cause so diagnosis does not lose its classification.
+  return kind === 'timeout' || kind === 'stalled' || kind === 'spawn' ? kind : 'manual';
+}
+
+/** The latest Flow 3 dispatch needing explicit reconciliation, if that
+ * attempt would otherwise be re-dispatched. Continuation paths that never
+ * re-run the work command (saved candidate, staged verification, a killed
+ * repair's saved baseline, a pinned quota continuation) own their interrupted
+ * attempt and are not held. */
+export function unresolvedAmbiguousDispatch(task: Task): DispatchRecord | undefined {
+  const latest = task.dispatchHistory?.at(-1);
+  if (!latest || latest.disposition === 'resolved') return undefined;
+  if (latest.phase !== 'resolve' && (task.nodeState?.candidate || task.nodeState?.verificationCorrection)) return undefined;
+  if ((latest.phase === 'repair' || latest.recoveredAsAmbiguous) &&
+      task.nodeState?.repairBaseline && task.nodeState.worker && existsSync(task.nodeState.worker)) return undefined;
+  // Quota continuations already hold their own unconfirmed dispatch behind explicit inspection.
+  if (task.nodeState?.quotaCapture || task.nodeState?.quotaWork?.dispatching) return undefined;
+  return latest.disposition === 'ambiguous' || latest.requiresReconciliation ? latest : undefined;
+}
+
+/** Record the operator's explicit, documented decision to repeat a possibly
+ * applied command. The reason is retained on the dispatch for audit. */
+export function resolveAmbiguousAttempt(run: Run, id: string, reason: string): void {
+  const task = run.tasks[id];
+  if (!task) throw new Error(`unknown task ${id}`);
+  if (task.status === 'running' || task.status === 'completed') throw new Error(`task ${id} cannot be resolved while ${task.status}`);
+  const dispatch = unresolvedAmbiguousDispatch(task);
+  if (!dispatch) throw new Error(`task ${id} has no unresolved ambiguous work attempt`);
+  if (!reason.trim()) throw new Error('ambiguous recovery requires an explicit --reason');
+  dispatch.disposition = 'resolved';
+  dispatch.resolution = 'safe-to-repeat';
+  dispatch.resolvedAt = new Date().toISOString();
+  dispatch.resolutionReason = reason.trim();
+  task.status = 'pending';
+  task.failureKind = null;
+  task.finishedAt = null;
+  task.result = `Attempt ${dispatch.attempt} explicitly resolved safe-to-repeat: ${reason.trim()}`;
+  task.pid = null;
+  logEvent(run, 'note', id, `ambiguous attempt ${dispatch.attempt} resolved safe-to-repeat: ${reason.trim()}`);
+  touch(run);
 }
 
 // Anything still 'running' after a restart cannot be running: our process
-// never started it. Requeue and report pids for orphan cleanup.
+// never started it. Requeue attempts with no dispatched work; hold dispatched
+// work whose result was not captured for explicit reconciliation.
 export function recoverInterrupted(run: Run): RecoveryResult {
   const requeued: string[] = [];
+  const ambiguous: string[] = [];
   const orphanPids: number[] = Object.values(run.flowState?.investigations ?? {}).flatMap(i => i.pid ? [i.pid] : []);
   // Historical pids are not forgotten: they move into the ledger as unknown
   // identities and remain reportable, but cannot authorize termination.
@@ -1181,21 +1241,74 @@ export function recoverInterrupted(run: Run): RecoveryResult {
     if (investigation.pid) recordOrphan(run, investigation.pid, 'investigation', key);
   }
   for (const task of Object.values(run.tasks)) {
+    const latest = task.dispatchHistory?.at(-1);
+    if (task.status === 'running' && latest?.attempt === task.attempts &&
+        (latest.phase === 'work' || latest.phase === 'setup' || latest.phase === 'resolve') &&
+        latest.disposition === 'captured' && (latest.exitCode === 0 ||
+          (latest.phase === 'work' && latest.exitCode != null && run.settings.failOnNonZeroExit === false)) &&
+        (latest.phase === 'resolve' || (!task.nodeState?.candidate && !task.nodeState?.verificationCorrection)) &&
+        !task.nodeState?.repairBaseline && !task.nodeState?.quotaWork && !task.nodeState?.quotaCapture) {
+      latest.requiresReconciliation = true;
+    }
+    // A Flow 3 run interrupted before dispatch markers existed recorded no
+    // outcome for its interrupted attempt: it may have dispatched external
+    // work, so recovery converts it to an explicitly ambiguous record.
+    const legacyInterrupted = run.settings.executionProfile === 'flow3' && task.attempts > 0 &&
+      !task.nodeState?.candidate && task.dispatchHistory?.at(-1)?.attempt !== task.attempts &&
+      (task.status === 'running' || (task.status === 'pending' && ['interrupted', 'killed'].includes(task.failureKind ?? '')));
+    if (legacyInterrupted) {
+      (task.dispatchHistory ??= []).push({
+        attempt: task.attempts,
+        attemptId: `legacy-recovery-${randomUUID()}`,
+        disposition: 'ambiguous',
+        createdAt: task.startedAt ?? new Date().toISOString(),
+        recoveredAsAmbiguous: 'legacy-missing-dispatch-record',
+      });
+    }
+    const pendingDispatch = unresolvedAmbiguousDispatch(task);
+    if (pendingDispatch && task.status !== 'completed') {
+      if (task.status === 'running' || task.status === 'pending') {
+        if (task.pid) {
+          orphanPids.push(task.pid);
+          recordOrphan(run, task.pid, 'task', task.id);
+        }
+        task.pid = null;
+        task.status = 'failed';
+        task.failureKind = ambiguousRecoveryFailureKind(task.failureKind);
+        task.finishedAt = new Date().toISOString();
+        const workerPath = task.nodeState?.worker;
+        const boundary = pendingDispatch.requiresReconciliation
+          ? `a successful ${pendingDispatch.phase ?? 'external'} result was captured, but its continuation was not safely recorded.`
+          : 'result was not captured.';
+        task.result = `Ambiguous external work from attempt ${pendingDispatch.attempt}; ${boundary}` +
+          ` Check the worker log and affected external systems, then either leave ${task.id} held or record the decision with` +
+          ` dag resume --resolve-ambiguous ${task.id} --resolution safe-to-repeat --reason <reason>` +
+          (workerPath && existsSync(workerPath) ? ` Unverified worker files may remain at ${workerPath}.` : '');
+        logEvent(run, 'task-interrupted', task.id, pendingDispatch.recoveredAsAmbiguous
+          ? `attempt ${pendingDispatch.attempt} has no dispatch record; held for explicit resolution`
+          : `attempt ${pendingDispatch.attempt}: ${boundary} Held for explicit resolution`);
+      }
+      ambiguous.push(task.id);
+      continue;
+    }
     if (task.status !== 'running') continue;
     if (task.pid) {
       orphanPids.push(task.pid);
       recordOrphan(run, task.pid, 'task', task.id);
     }
     task.pid = null;
+    task.finishedAt = new Date().toISOString();
     task.status = 'pending';
     task.failureKind = 'interrupted';
-    task.result = 'interrupted (process died); requeued';
-    task.finishedAt = new Date().toISOString();
+    const preDispatch = run.settings.executionProfile === 'flow3' && task.dispatchHistory?.at(-1)?.attempt === task.attempts &&
+      task.dispatchHistory?.at(-1)?.disposition === 'not-dispatched';
+    if (preDispatch) task.attemptsInCycle = Math.max(0, task.attemptsInCycle - 1);
+    task.result = preDispatch ? 'interrupted (process died before work dispatch); requeued' : 'interrupted (process died); requeued';
     requeued.push(task.id);
-    logEvent(run, 'task-interrupted', task.id, `was running at startup; requeued`);
+    logEvent(run, 'task-interrupted', task.id, preDispatch ? 'was running before work dispatch; requeued' : 'was running at startup; requeued');
   }
-  if (requeued.length > 0) touch(run);
-  return { requeued, orphanPids };
+  if (requeued.length > 0 || ambiguous.length > 0) touch(run);
+  return { requeued, orphanPids, ambiguous };
 }
 
 // Every recorded pid is from a process this run no longer owns: a live runner

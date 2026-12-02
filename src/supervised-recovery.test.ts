@@ -10,7 +10,7 @@ import { cliEntryArgs } from './launcher.js';
 import { killOrphans, loadRun, newRun, readLock, saveRun } from './store.js';
 import { gitRepo, tempDir } from './test-helpers.js';
 
-test('supervised server resumes a hard crash and investigates an unfamiliar failure', { timeout: 180_000 }, async () => {
+test('supervised server holds an uncertain crash until explicit reconciliation, then investigates a failure', { timeout: 180_000 }, async () => {
   const cwd = gitRepo(), file = join(cwd, 'dag.run.json');
   const scratch = tempDir(), marker = join(scratch, 'started.txt');
   writeFileSync(join(cwd, 'work.mjs'), `
@@ -79,7 +79,17 @@ test('supervised server resumes a hard crash and investigates an unfamiliar fail
     assert.equal(Number(readFileSync(marker, 'utf8')), owner);
     process.kill(owner, 'SIGKILL');
 
-    await waitUntil(() => loadRun(file).flowState?.productComplete === true);
+    await waitUntil(() => loadRun(file).tasks.amount.status === 'failed' && !readLock(file));
+    const held = loadRun(file);
+    assert.match(held.tasks.amount.result ?? '', /Ambiguous external work/);
+    assert.equal(held.tasks.amount.attempts, 1, 'supervisor must not silently replay the worker');
+    const resolution = spawnSync(process.execPath, [...cliEntryArgs(), 'resume', '--file', file,
+      '--resolve-ambiguous', 'amount', '--resolution', 'safe-to-repeat', '--reason', 'fixture only writes a local test file'],
+      { cwd, encoding: 'utf8', windowsHide: true, timeout: 30_000 });
+    assert.equal(resolution.status, 0, resolution.stderr);
+    const continuation = spawnSync(process.execPath, [...cliEntryArgs(), 'run', '--file', file],
+      { cwd, encoding: 'utf8', windowsHide: true, timeout: 90_000 });
+    assert.equal(continuation.status, 0, continuation.stderr || continuation.stdout);
     const recovered = loadRun(file);
     assert.equal(recovered.id, run.id);
     assert.equal(recovered.tasks.amount.attempts, 2);

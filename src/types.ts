@@ -70,6 +70,31 @@ export type FailureKind =
   | 'setup'
   | 'plan';
 
+/** Durable outcome state for one Flow 3 external-command dispatch.
+ * `not-dispatched` = the attempt is open but the executor has not run yet;
+ * `ambiguous` = dispatched and durably marked so, result not yet captured;
+ * `captured` = the outcome (exit code, output digest) is durably known;
+ * `resolved` = the operator recorded an explicit safe-to-repeat decision. */
+export interface DispatchRecord {
+  attempt: number;
+  attemptId: string;
+  phase?: 'setup' | 'work' | 'repair' | 'resolve';
+  commandDigest?: string;
+  disposition: 'not-dispatched' | 'ambiguous' | 'captured' | 'resolved';
+  createdAt: string;
+  dispatchedAt?: string;
+  terminalAt?: string;
+  exitCode?: number | null;
+  outputDigest?: string;
+  /** Successful result persisted before a crash left the work unverified. */
+  requiresReconciliation?: boolean;
+  resolution?: 'safe-to-repeat';
+  resolvedAt?: string;
+  resolutionReason?: string;
+  /** An interrupted attempt from before dispatch markers existed: its outcome was never recorded. */
+  recoveredAsAmbiguous?: 'legacy-missing-dispatch-record';
+}
+
 // Event vocabulary written to events.jsonl and the viewer's live feed.
 export type EventType =
   | 'run-start'
@@ -131,6 +156,9 @@ export interface Task {
   integrationQueuedAt?: string;
   reviewSourceCommit?: string;
   phaseHistory?: Array<{ attempt: number; phase: string; startedAt: string; finishedAt: string; durationMs: number; outcome: string }>;
+  // Lifetime history of Flow 3 external-command dispatches, including explicit
+  // recovery decisions; the latest open record holds replay authority.
+  dispatchHistory?: DispatchRecord[];
   milestones?: { implementedAt?: string; checkedAt?: string; reviewedAt?: string; integratedAt?: string };
   id: string;
   title: string;
@@ -480,7 +508,7 @@ export const DEFINITION_FIELDS = [
 // progresses, which is exactly why they live apart from the definition.
 export const DYNAMIC_FIELDS = [
   'nodeState',
-  'executionBudget', 'integrationReceipt', 'phaseHistory', 'milestones',
+  'executionBudget', 'integrationReceipt', 'phaseHistory', 'dispatchHistory', 'milestones',
   'integrationQueuedAt',
   'reviewSourceCommit',
   'status',

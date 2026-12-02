@@ -437,6 +437,20 @@ candidate commit object. A further crash can resume verification of the same
 saved edits without another coding dispatch or repair charge. Focused sibling
 checks are limited to owners that are still accepted at verification time.
 
+If a crash leaves a worker's result unknown, or a successful result was saved
+before a verified candidate, Flow 3 holds the task for reconciliation.
+The same hold applies to uncertain setup or conflict-resolver dispatches.
+The interrupted worker's worktree remains available for inspection. A task
+cannot restart while a recorded prior worker for that task may still be alive.
+Independent tasks can continue. Check the worker's logs and any affected
+external systems before deciding whether the
+operation can safely repeat. Record that decision with
+`dag resume --file <run-file> --resolve-ambiguous <task-id> --resolution safe-to-repeat --reason "<why it is safe>"`,
+then continue with `dag run --file <run-file>`. The existing attempt limit still
+applies. If it is exhausted, use `dag retry --file <run-file> --id <task-id>`
+after recording the resolution to start a new retry cycle. Leave the task held
+if repeating could duplicate an effect or the evidence is inconclusive.
+
 Flow 3 handles failures with known recovery actions first. An unfamiliar worker
 failure can go straight to the recovery LLM with its saved workspace. A concrete
 worker failure still uses its normal implementation retry first and can ask for

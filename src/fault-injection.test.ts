@@ -236,6 +236,10 @@ test('T1 Flow 3 hard crash with MERGE_HEAD present: resume re-lands saved candid
     mergeDetails,
     candidateBranches,
   });
+  assert.equal(workAfterResume, workBeforeResume, 'resume must not reimplement a verified candidate');
+  assert.equal(after.tasks.b.status, 'failed');
+  assert.match(after.tasks.b.result ?? '', /Ambiguous external work/);
+  assert.ok(after.tasks.b.nodeState?.candidate, 'the verified candidate remains available after an uncertain resolver');
 });
 
 // ---------------------------------------------------------------------------
@@ -1011,20 +1015,19 @@ test('T2 Flow 3 hard crash with 4 active workers: leftover worktrees, refs, orph
       issues: result?.flow3?.issues ?? [],
     },
   });
-  assert.deepEqual(remainingWorktrees, [], 'resume must remove every dead-run worktree');
+  assert.equal(leftoverWorkerDirs.length, 4, 'uncertain worker worktrees must remain available for inspection');
+  assert.deepEqual((result?.interrupted?.ambiguous ?? []).sort(), ['a', 'b', 'c', 'd']);
+  assert.equal(result?.flow3?.passed, false, 'uncertain work cannot be accepted');
   const reaped = executorLog(dir).filter((event) => event.event === 'dag' && /reaped \d+\/\d+ orphan/.test((event as { message?: string }).message ?? '')).map((event) => (event as { message?: string }).message ?? '');
   assert.ok(reaped.some((message) => message.includes(`reaped ${attested.length}/${attested.length} orphan`)), `resume must report reaping every attested orphan: ${reaped.join('; ')}`);
-  assert.ok(salvageRefs.length > 0, 'uncommitted worker edits must be salvaged before removal');
+  for (const path of leftoverWorkerDirs) assert.ok(existsSync(path), 'uncertain worker files remain accessible');
   const workBeforeThird = workStarts(dir);
   const third = startHarness(config);
   await third.waitFor('HARNESS_RESULT', 120_000);
   await third.exited;
   assert.equal(workStarts(dir), workBeforeThird, 'a second resume must be idempotent and must not reimplement');
-  assert.deepEqual(
-    worktrees(repo).map((entry) => entry.path).filter((path) => resolve(path) !== resolve(repo)),
-    [],
-    'a second resume must not leave worktrees',
-  );
+  assert.deepEqual(worktrees(repo).map((entry) => entry.path).filter((path) => /[\\/]worker-/.test(path)).sort(),
+    leftoverWorkerDirs.sort(), 'a second resume preserves the same uncertain worktrees');
   // Clean up every deliberately detached worker so the suite cannot leak them.
   cleanupWorkers(dir);
 });

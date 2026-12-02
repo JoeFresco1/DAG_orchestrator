@@ -7,7 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { DagRunner, shellExecutor, type Executor } from '../runner.js';
 import { gitRepo } from '../test-helpers.js';
 import { git } from '../git-worktree.js';
-import { killOrphans, killPid, loadRun, orphanedPids, recoverInterrupted, recordOrphan, retryTask, saveRun } from '../store.js';
+import { killOrphans, killPid, loadRun, orphanedPids, recoverInterrupted, recordOrphan, resolveAmbiguousAttempt, retryTask, saveRun } from '../store.js';
 import { compileFlowPlan } from './graph.js';
 import { validateFlowSettings, type FlowSettings } from './contracts.js';
 
@@ -399,6 +399,12 @@ test('process death after claim or diagnosis preserves the investigation and nev
     assert.equal(died.status, 71, died.stderr);
     f.run = loadRun(f.file); const record = Object.values(f.run.flowState!.investigations!)[0];
     assert.equal(record.status, boundary); assert.equal(f.run.flowState!.nodeRepairs!.amount.used, 0);
+    assert.deepEqual(recoverInterrupted(f.run).ambiguous, ['amount']);
+    assert.equal(f.run.tasks.amount.attempts, 1);
+    // The fixture's coding command only overwrites the same local source file.
+    // Resolve that hold to exercise investigation reuse independently.
+    resolveAmbiguousAttempt(f.run, 'amount', 'the fixture only overwrites the same local source file');
+    saveRun(f.run, f.file);
     const resumed = runner(f); await resumed.r.start();
     assert.equal(resumed.calls.includes('investigate'), false);
     assert.equal(Object.keys(f.run.flowState!.investigations!).length, 1);

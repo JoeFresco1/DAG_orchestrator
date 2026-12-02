@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlin
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { addTask, acquireLock, attemptLogPath, atomicWriteJson, clearOrphan, heartbeatPath, isProcessAlive, killOrphans, lockHeldBy, logEvent, orphanedPids, recoverInterrupted, recordOrphan, runPaths, skipBlocked, skipGated } from '../store.js';
+import { addTask, acquireLock, attemptLogPath, atomicWriteJson, clearOrphan, heartbeatPath, isProcessAlive, killOrphans, lockHeldBy, logEvent, orphanedPids, recoverInterrupted, recordOrphan, runPaths, skipBlocked, skipGated, unresolvedAmbiguousDispatch } from '../store.js';
 import { commitAll, createTaskWorktree, ensureIntegrationWorktree, git, isGitRepo, reconcileRunWorktrees, removeWorktree, snapshotCommit, snapshotExcludes } from '../git-worktree.js';
 import { depsMet, describeDeps, gateBlocks, transitiveDepSet } from '../graph.js';
 import { planAttempt } from '../harness-chain.js';
@@ -10,7 +10,7 @@ import { findHarness, inferHarnessForCmd } from '../harnesses.js';
 import { captureExecutionPolicy } from '../execution-policy.js';
 import { checkCommand } from '../planning/compile.js';
 import { recordPlanningAcceptance } from '../planning/runtime.js';
-import { describeSettingsProblems, validateSettingsPatch, type DagEvent, type FailureKind, type Run, type Task } from '../types.js';
+import { describeSettingsProblems, validateSettingsPatch, type DagEvent, type DispatchRecord, type FailureKind, type Run, type Task } from '../types.js';
 import { parseVerdict, stripAnsi, type ExecContext, type ExecOutcome, type Executor, type RunnerOptions, type RunSummary } from '../runner.js';
 import type { WorkerSession } from '../agent-session.js';
 import { PHASE_TIMEOUTS, safeRelativePath, type Candidate, type Checkpoint, type CheckResult, type FlowSettings, type Phase, type RepairContext, type RepairDecision, type RepairIntent } from './contracts.js';
@@ -39,6 +39,23 @@ const hash = (text: string | Buffer) => createHash('sha256').update(text).digest
 const definition = (task: Task) => hash(JSON.stringify({ node: task.node, spec: task.spec, cmd: task.cmd, deps: task.deps, chain: task.harnessChain }));
 const failure = (message: string, kind: FailureKind = 'exit') => Object.assign(new Error(message), { kind });
 const checkpointRepair = (task: Task) => !!(task.node?.repair_of || task.nodeState?.repairCheckpoint);
+
+/** Phases whose commands run external work; their dispatches are durably marked. */
+const EXTERNAL_PHASES = ['setup', 'work', 'repair', 'resolve'] as const;
+type ExternalPhase = typeof EXTERNAL_PHASES[number];
+const isExternalPhase = (phase: Phase): phase is ExternalPhase => (EXTERNAL_PHASES as readonly string[]).includes(phase);
+
+/** The open dispatch marker for this attempt+phase: the existing not-dispatched
+ * or ambiguous record, or a fresh not-dispatched one when the latest entry for
+ * the phase is terminal (each repeat dispatch gets its own marker). */
+function dispatchMarker(observed: Task, phase: Phase): DispatchRecord | undefined {
+  if (!isExternalPhase(phase) || observed.attempts <= 0) return undefined;
+  const open = [...(observed.dispatchHistory ?? [])].reverse()
+    .find(record => record.attempt === observed.attempts && record.phase === phase &&
+      (record.disposition === 'not-dispatched' || record.disposition === 'ambiguous'));
+  if (open) return open;
+  return { attempt: observed.attempts, attemptId: randomUUID(), phase, disposition: 'not-dispatched', createdAt: now() };
+}
 
 /** Parse git diff --no-renames --name-status -z without interpreting path quoting. */
 function diffPaths(output: string): { status: string; file: string }[] {
@@ -75,7 +92,7 @@ export class FlowRunner {
   private budgetReached = false;
   private deadline = 0;
   private logBytes = new Map<string, number>();
-  private recovery = { requeued: [] as string[], orphanPids: [] as number[] };
+  private recovery = { requeued: [] as string[], orphanPids: [] as number[], ambiguous: [] as string[] };
   private unresolvedOrphans: number[] = [];
 
   private hasUnresolvedOrphans(): boolean {
@@ -181,7 +198,8 @@ export class FlowRunner {
       // Admission can add edges after completionScope was calculated.
       this.reopenProducers(this.required());
       for (const id of this.scope) if (!this.state.tasks[id].node) throw Error(`${id}: Flow 3.0 needs goal, touches, creates, relies_on and one verify command (dag edit --verify ...)`);
-      this.recovery = recoverInterrupted(this.state);
+      const recovery = recoverInterrupted(this.state);
+      this.recovery = { ...recovery, ambiguous: recovery.ambiguous ?? [] };
       if (this.opts.killOrphansOnResume !== false && orphanedPids(this.state).length > 0 &&
           (!file || lockHeldBy(file))) {
         const killed = killOrphans(this.state, this.recovery.orphanPids);
@@ -195,6 +213,7 @@ export class FlowRunner {
         const state = task.nodeState;
         if (state?.quotaCapture?.path) protectedWorktrees.add(state.quotaCapture.path);
         if (state?.worker && state.repairBaseline) protectedWorktrees.add(state.worker);
+        if (state?.worker && (unresolvedAmbiguousDispatch(task) || this.hasUnresolvedOrphans())) protectedWorktrees.add(state.worker);
       }
       const reconciled = await reconcileRunWorktrees(this.repo, this.state.id, {
         protect: protectedWorktrees,
@@ -562,6 +581,10 @@ export class FlowRunner {
     // Merge redos have their own budget and never consume implementation attempts.
     const attemptLimit = Math.max(chain?.length ?? 0, Math.min(2, Math.max(1, task.maxAttempts))) + (task.mergeRetries ?? 0);
     try {
+      const ambiguous = unresolvedAmbiguousDispatch(task);
+      if (ambiguous) throw failure(`Ambiguous external work from attempt ${ambiguous.attempt}. Resolve it with dag resume --resolve-ambiguous ${task.id} --resolution safe-to-repeat --reason <reason>`, 'manual');
+      if (this.state.orphanLedger.some(entry => entry.source === 'task' && entry.ref === task.id && isProcessAlive(entry.pid)))
+        throw failure('Prior worker process may still be running; inspect the orphan before repeating this task', 'manual');
       const saved = task.nodeState?.candidate;
       const priorRepair = task.nodeState?.repairContext;
       if (!checkpointRepair(task) && !saved && !task.nodeState?.repairBaseline && priorRepair && task.nodeState?.decision?.action === 'hold' &&
@@ -598,6 +621,9 @@ export class FlowRunner {
       let base = '';
       for (; (continuation || task.attemptsInCycle < attemptLimit) && !this.stopped();) {
         task.status = 'running'; if (!continuation) { task.attempts++; task.attemptsInCycle++; }
+        // The open attempt is durable before any dispatch: a crash before the
+        // executor runs is a safe pre-dispatch requeue, not an ambiguous hold.
+        if (!continuation) (task.dispatchHistory ??= []).push({ attempt: task.attempts, attemptId: randomUUID(), phase: 'work', disposition: 'not-dispatched', createdAt: now() });
         task.startedAt = now(); task.finishedAt = null; task.failureKind = null; task.result = null;
         task.nodeState = { ...task.nodeState, worker: worker.path };
         if (!checkpointRepair(task)) delete task.nodeState.decision;
@@ -1120,6 +1146,11 @@ export class FlowRunner {
       }
       abort(failure(`${phase} stalled for ${idle}ms`, 'stalled'));
     }, Math.max(5, Math.min(1000, idle / 3)));
+    // Ordinary dispatch durability: the open marker for this attempt is
+    // durable before the executor can produce any external effect, so a crash
+    // between dispatch and result capture leaves an explicitly ambiguous
+    // attempt instead of a silently replayable one.
+    const dispatch = this.state.tasks[observed.id] ? dispatchMarker(observed, phase) : undefined;
     const context: ExecContext = {
       // 'lean' here is the codex sandbox policy (workspaces are worktrees
       // under Flow 3.0 too, exactly as under lean) — not the execution profile.
@@ -1140,9 +1171,33 @@ export class FlowRunner {
       } },
     };
     let status = 'pass';
-    const execution = Promise.resolve().then(() => this.opts.executor(task, context, command)).finally(() => { settled = true; });
+    const execution = Promise.resolve().then(() => {
+      if (finished) throw failure('Stopped before dispatch', 'killed');
+      if (dispatch) {
+        // Save before invocation so a crash leaves the dispatch ambiguous.
+        dispatch.commandDigest = hash(command);
+        dispatch.disposition = 'ambiguous';
+        dispatch.dispatchedAt = now();
+        const history = observed.dispatchHistory ??= [];
+        if (history.at(-1) !== dispatch) {
+          const index = history.indexOf(dispatch);
+          if (index !== -1) history.splice(index, 1);
+          history.push(dispatch);
+        }
+        this.save();
+      }
+      return this.opts.executor(task, context, command);
+    }).finally(() => { settled = true; });
     try {
       const outcome = await Promise.race([execution, aborted]);
+      if (dispatch && dispatch.disposition === 'ambiguous') {
+        // The known outcome is durable before any later phase can fail: a
+        // crash past this capture never replays the command unknowingly.
+        const exitCode = outcome.exitCode;
+        const outputDigest = hash(outcome.output);
+        Object.assign(dispatch, { disposition: 'captured', terminalAt: now(), exitCode, outputDigest });
+        this.save();
+      }
       observed.exitCode = outcome.exitCode;
       if (['verify', 'checkpoint', 'integration', 'review'].includes(phase) && this.opts.file) {
         evidenceRef = join(runPaths(this.opts.file).dir, 'flow3', `check-${randomUUID()}.json`);
@@ -1168,6 +1223,13 @@ export class FlowRunner {
       }
       return { ...outcome, evidenceRef, artifacts: ['verify', 'checkpoint', 'integration'].includes(phase) ? evidenceArtifacts(command, this.settings, cwd) : undefined };
     } catch (error) {
+      if (dispatch && dispatch.disposition === 'ambiguous' && (error as { kind?: string }).kind === 'spawn') {
+        // The command never launched: a known no-effect outcome, captured as such.
+        dispatch.disposition = 'captured';
+        dispatch.terminalAt = now();
+        dispatch.exitCode = null;
+        this.save();
+      }
       if (evidenceRef) Object.assign(error as object, { evidenceRef });
       status = (error as Error).message; finished = true;
       if (!settled) killOnce();
